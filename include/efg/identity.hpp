@@ -232,7 +232,7 @@ struct hash<efg::StrongId<Tag>> {
         efg::u64 z = id.value() + 0x9E3779B97F4A7C15ull;
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        return static_cast<size_t>(z ^ (z >> 31));
+        return efg::convert_to<size_t>(z ^ (z >> 31));
     }
 };
 
@@ -242,7 +242,7 @@ struct hash<efg::Generation> {
         efg::u64 z = generation.value() + 0x9E3779B97F4A7C15ull;
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        return static_cast<size_t>(z ^ (z >> 31));
+        return efg::convert_to<size_t>(z ^ (z >> 31));
     }
 };
 

@@ -9,6 +9,7 @@
 #ifndef EFG_STATUS_HPP
 #define EFG_STATUS_HPP
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <type_traits>

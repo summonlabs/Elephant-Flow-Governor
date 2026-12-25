@@ -70,10 +70,20 @@ Status PathTable::submit(const PathDescriptor& path) {
     }
     const auto it = entries_.find(path.path);
     if (it == entries_.end()) {
+        const auto swept = swept_.find(path.path);
+        if (swept != swept_.end() && (path.generation < swept->second.first ||
+                                      (path.generation == swept->second.first &&
+                                       path.validity.issued_at < swept->second.second))) {
+            return make_status(StatusCode::Stale,
+                               "path descriptor is older than one that has already expired");
+        }
         if (entries_.size() >= limits_.max_paths) {
             return make_status(StatusCode::CapacityExceeded, "path table is full");
         }
         entries_.emplace(path.path, path);
+        if (swept != swept_.end()) {
+            swept_.erase(swept);
+        }
         return {};
     }
     const PathDescriptor& existing = it->second;
@@ -92,6 +102,12 @@ Status PathTable::submit(const PathDescriptor& path) {
         return make_status(StatusCode::ContradictoryEvidence,
                            "same path generation and issue tick with a different resource set");
     }
+    if (path.generation == existing.generation && path.resources != existing.resources) {
+        // A re-route has to be visible as a change of generation. Under the same
+        // generation nothing would withdraw what the old binding justified.
+        return make_status(StatusCode::Conflict,
+                           "a different resource set requires a new path generation");
+    }
     it->second = path;
     return {};
 }
@@ -99,6 +115,11 @@ Status PathTable::submit(const PathDescriptor& path) {
 Status PathTable::expire(Tick now) {
     for (auto it = entries_.begin(); it != entries_.end();) {
         if (it->second.validity.expired_at(now) || !it->second.validity.well_formed()) {
+            // The generation is remembered, so a delayed duplicate cannot bring an
+            // old route back once the newer descriptor is gone.
+            if (swept_.size() < limits_.max_paths || swept_.count(it->first) != 0) {
+                swept_[it->first] = {it->second.generation, it->second.validity.issued_at};
+            }
             it = entries_.erase(it);
         } else {
             ++it;

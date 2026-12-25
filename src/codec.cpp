@@ -11,8 +11,6 @@
 namespace efg {
 namespace {
 
-constexpr std::size_t kMaxStringBytes = limits::kMaxNameBytes;
-
 [[nodiscard]] Status fail(const char* what) {
     return make_status(StatusCode::Truncated, what);
 }
@@ -49,6 +47,13 @@ template <typename Enum>
     out = static_cast<Enum>(raw);
     return {};
 }
+
+// Every bit a stored flag word may carry. A bit outside is not a flag of this
+// format and is refused like an unrecognized enumeration value.
+constexpr u32 kKnownBindings =
+    kAuthorityFlowBound | kAuthorityPathBound | kAuthorityCapacityBound | kAuthorityPolicyBound |
+    kAuthorityEpochBound | kAuthorityPublisherBound | kAuthorityWindowBound | kAuthorityBootBound;
+constexpr u32 kKnownSuppressions = (static_cast<u32>(SuppressReason::ShuttingDown) << 1) - 1u;
 
 }  // namespace
 
@@ -551,6 +556,9 @@ Status decode(ByteReader& reader, AuthorityVector& authority) {
     if (!reader.read_u32(authority.bound_flags)) {
         return fail("authority binding flags are truncated");
     }
+    if ((authority.bound_flags & ~kKnownBindings) != 0) {
+        return bad_value("authority binding flag is not recognized");
+    }
     return {};
 }
 
@@ -742,6 +750,9 @@ Status decode(ByteReader& reader, GovernanceIntent& intent) {
     u32 suppressed = 0;
     if (!reader.read_u32(suppressed)) {
         return fail("intent suppression reason is truncated");
+    }
+    if ((suppressed & ~kKnownSuppressions) != 0) {
+        return bad_value("intent suppression reason is not recognized");
     }
     intent.suppressed = static_cast<SuppressReason>(suppressed);
     EFG_TRY(decode(reader, intent.requested));

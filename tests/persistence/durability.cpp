@@ -86,7 +86,7 @@ EFG_TEST(persistence, a_journal_round_trips_records_in_order) {
         },
         stats));
     EFG_CHECK_EQ(sequences.size(), 8u);
-    EFG_CHECK_EQ(total, 8 * 16 + 28);
+    EFG_CHECK_EQ(total, 8u * 16u + 28u);
     for (std::size_t i = 0; i < sequences.size(); ++i) {
         EFG_CHECK_EQ(sequences[i], i + 1);
     }
@@ -250,8 +250,8 @@ EFG_TEST(persistence, a_restart_demotes_every_classification_and_fences_every_in
 
         for (int i = 0; i < 4; ++i) {
             EFG_CHECK_OK(durable.record_evidence(
-                sample(FlowId{1}, EvidenceWindowId{static_cast<u64>(i) + 1}, start + i * 10,
-                       start + (i + 1) * 10, 90000 * (static_cast<u64>(i) + 1), 90000, PathId{1},
+                sample(FlowId{1}, EvidenceWindowId{static_cast<u64>(i) + 1}, start + static_cast<Tick>(i) * 10,
+                       start + (static_cast<Tick>(i) + 1) * 10, 90000 * (static_cast<u64>(i) + 1), 90000, PathId{1},
                        Generation::initial(), static_cast<u64>(i) + 1)));
         }
         StatusOr<FlowClassification> classification = durable.governor().classification(

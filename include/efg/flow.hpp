@@ -174,6 +174,10 @@ struct FlowMeasurements {
     [[nodiscard]] u64 digest() const;
 };
 
+/// Retained window volume above what the reserved guarantee of the binding
+/// resource covers over the observed duration. Zero while capacity is unknown.
+[[nodiscard]] u64 volume_over_guarantee(const FlowMeasurements& measurements);
+
 /// Outcome of appending a sample to a ledger.
 enum class AppendOutcome : std::uint8_t {
     Accepted = 0,
@@ -218,12 +222,21 @@ public:
         return samples_.empty() ? nullptr : &samples_.back();
     }
     [[nodiscard]] const ValidityWindow& latest_validity() const noexcept { return latest_validity_; }
+    /// True while the retained run consists of the one window that followed a
+    /// telemetry gap. The next contiguous window makes the run measurable again.
     [[nodiscard]] bool gap_detected() const noexcept { return gap_detected_; }
 
     /// True when the flow reported on a different path generation during this
     /// generation's lifetime. The retained measurement window restarts at that
     /// point so a rate is never computed across two different path bindings.
     [[nodiscard]] bool path_changed() const noexcept { return path_changed_; }
+
+    /// Take over what the retained windows alone do not show after a restore: the
+    /// gap in front of them and the windows that were dropped before.
+    void restore_marks(bool gap_detected, u64 dropped_windows) noexcept {
+        gap_detected_ = gap_detected;
+        dropped_windows_ = max_of(dropped_windows_, dropped_windows);
+    }
 
     /// Derive measurements using only the evidence currently retained.
     [[nodiscard]] FlowMeasurements measurements() const;

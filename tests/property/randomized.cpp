@@ -44,11 +44,11 @@ Outcome run_workload(u64 seed, std::size_t operations, bool hostile) {
     SeededRandom random(seed);
     GovernorConfig config;
     config.max_flows = 256;
-    config.samples_per_flow = 2 + static_cast<std::size_t>(random.next_below(4));
+    config.samples_per_flow = 2 + convert_to<std::size_t>(random.next_below(4));
     config.max_telemetry_gap_ticks = 5 + random.next_below(50);
     config.classification_validity_ticks = 64 + random.next_below(4096);
     config.intent_duration_ticks = 16 + random.next_below(512);
-    config.max_history_per_flow = 8 + static_cast<std::size_t>(random.next_below(32));
+    config.max_history_per_flow = 8 + convert_to<std::size_t>(random.next_below(32));
 
     Governor governor(config);
     governor.set_incarnation(boot(1 + random.next_below(4), 1 + random.next_below(4)));
@@ -167,7 +167,7 @@ Outcome run_workload(u64 seed, std::size_t operations, bool hostile) {
     }
 
     for (u64 id = 1; id <= streams.size(); ++id) {
-        const Tick sweep = streams[static_cast<std::size_t>(id - 1)].cursor + 1;
+        const Tick sweep = streams[convert_to<std::size_t>(id - 1)].cursor + 1;
         (void)governor.tick(sweep);
     }
 
@@ -238,7 +238,7 @@ EFG_TEST(property, every_corruption_of_an_encoded_sample_is_detected) {
     std::size_t decoded_mutations = 0;
     for (int trial = 0; trial < 2000; ++trial) {
         std::vector<std::byte> mutated = bytes;
-        const std::size_t index = static_cast<std::size_t>(random.next_below(mutated.size()));
+        const std::size_t index = convert_to<std::size_t>(random.next_below(mutated.size()));
         mutated[index] ^= static_cast<std::byte>(1u << static_cast<unsigned>(random.next_below(8)));
 
         ByteReader reader(mutated);

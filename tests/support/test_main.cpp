@@ -54,11 +54,17 @@ int run_all(int argc, char** argv) {
 
     std::size_t passed = 0;
     std::size_t failed = 0;
+    // The full name of a case selects that case alone.
+    bool exact = false;
+    for (const TestCase& test : registry()) {
+        exact = exact || (filter != nullptr && std::string{test.suite} + "." + test.name == filter);
+    }
     for (const TestCase& test : registry()) {
         std::string full{test.suite};
         full.push_back('.');
         full.append(test.name);
-        if (filter != nullptr && full.find(filter) == std::string::npos) {
+        if (filter != nullptr &&
+            (exact ? full != filter : full.find(filter) == std::string::npos)) {
             continue;
         }
         if (list) {
@@ -89,7 +95,7 @@ int run_all(int argc, char** argv) {
     }
     std::printf("%zu passed, %zu failed\n", passed, failed);
     std::fflush(stdout);
-    return failed == 0 ? 0 : 1;
+    return failed == 0 && passed != 0 ? 0 : 1;
 }
 
 }  // namespace efgtest

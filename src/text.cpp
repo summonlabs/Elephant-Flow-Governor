@@ -19,6 +19,42 @@ constexpr char hex_digit(unsigned value) noexcept {
                        : static_cast<char>('a' + static_cast<int>(value - 10u));
 }
 
+/// Length of the well formed UTF-8 sequence at the position, 0 when there is none.
+std::size_t utf8_length(std::string_view text, std::size_t at) noexcept {
+    const auto byte = [text](std::size_t i) -> unsigned {
+        return i < text.size() ? static_cast<unsigned char>(text[i]) : 0u;
+    };
+    const unsigned lead = byte(at);
+    std::size_t length = 0;
+    unsigned low = 0x80u;
+    unsigned high = 0xBFu;
+    if (lead < 0x80u) {
+        return 1;
+    }
+    if (lead >= 0xC2u && lead <= 0xDFu) {
+        length = 2;
+    } else if (lead >= 0xE0u && lead <= 0xEFu) {
+        length = 3;
+        low = lead == 0xE0u ? 0xA0u : 0x80u;    // no overlong form
+        high = lead == 0xEDu ? 0x9Fu : 0xBFu;   // no surrogate
+    } else if (lead >= 0xF0u && lead <= 0xF4u) {
+        length = 4;
+        low = lead == 0xF0u ? 0x90u : 0x80u;
+        high = lead == 0xF4u ? 0x8Fu : 0xBFu;
+    } else {
+        return 0;
+    }
+    if (byte(at + 1) < low || byte(at + 1) > high) {
+        return 0;
+    }
+    for (std::size_t i = 2; i < length; ++i) {
+        if ((byte(at + i) & 0xC0u) != 0x80u) {
+            return 0;
+        }
+    }
+    return length;
+}
+
 }  // namespace
 
 void append_u64(std::string& out, u64 value) {
@@ -81,8 +117,22 @@ std::string to_percent(BasisPoints bp) {
 
 void append_json_string(std::string& out, std::string_view text) {
     out.push_back(kQuote);
-    for (const char c : text) {
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
         const unsigned uc = static_cast<unsigned char>(c);
+        if (uc >= 0x80u) {
+            // JSON text is UTF-8. A byte that belongs to no character becomes the
+            // replacement character, otherwise no reader accepts the document.
+            const std::size_t length = utf8_length(text, i);
+            if (length == 0) {
+                out.push_back(kBackslash);
+                out.append("ufffd");
+            } else {
+                out.append(text.substr(i, length));
+                i += length - 1;
+            }
+            continue;
+        }
         switch (uc) {
             case 34u:
                 out.push_back(kBackslash);

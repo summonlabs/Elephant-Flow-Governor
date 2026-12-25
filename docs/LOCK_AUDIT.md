@@ -28,7 +28,7 @@ below.
 | Mutex re-entry through callbacks | No | `DecisionSink` is invoked from `process_request` with no lock held. There is no other callback surface. |
 | Event emission while internal locks are held | No | `Governor::submit_evidence`, `Governor::tick` and `IntentLedger::record` perform no I/O, no logging and no callbacks. Durable writes happen in `DurableGovernor`, which is never called under `mu_`. |
 | Worker shutdown while holding locks workers need | No | `stop()` and `cancel()` set state and notify under `mu_`, then **release the lock**, then join. The worker's exit path takes `mu_` only after the queue predicate has already let it out of the wait. |
-| Joining a thread while holding state required by that thread | No | Both join sites (`GovernorService::stop`, `GovernorService::cancel`) are outside every lock region; the join statement appears after the `std::lock_guard` scope has ended. |
+| Joining a thread while holding state required by that thread | No | The one join site (`GovernorService::shut_down`, used by `stop()` and `cancel()`) is outside every lock region: one caller takes the thread out under the lock and joins it after the lock has been released, every other caller waits for the end of that shutdown. |
 | Reversed lock ordering on cancellation paths | No | There is only one lock in the process, so no ordering exists to reverse. `g_runtime_mutex` is taken only inside `NetworkRuntime`'s constructor and destructor and never nests with `mu_`. |
 | Progress callbacks that re-enter mutable state | No | The only callback is the decision sink, and it runs lock-free on the worker thread by construction. A sink that re-enters service queries is explicitly supported and tested. |
 | Shutdown paths that prevent work from completing while waiting for it | No | `stop()` clears `accepting_` but keeps draining the queue: the worker's wait predicate is `!queue_.empty() || state_ != Running`, and the loop only breaks when the queue is empty **and** the state left `Running`. `cancel()` clears the queue under the lock, which makes the predicate immediately true. Both paths are tested (`every_accepted_request_is_processed_before_stop_returns`, `cancellation_discards_pending_work_without_reporting_success`). |
@@ -42,10 +42,9 @@ below.
    held, so a blocking sink stalls the service but cannot deadlock it. The
    service is documented as the place to do bounded work.
 2. *`stop()` called from inside a sink.* A sink runs on the worker thread;
-   `stop()` joins the worker. Joining the calling thread is self-deadlock.
-   `GovernorService::on_worker_thread()` exists precisely so a sink can detect
-   this. The library does not call `stop()` from a sink and the documentation
-   names the condition.
+   `stop()` joins the worker. Joining the calling thread would be self-deadlock,
+   so on that thread `stop()` and `cancel()` only request the shutdown and return
+   `Busy`. `GovernorService::on_worker_thread()` lets a sink detect the case.
 3. *Coordinator session thread racing the accessors.* Eliminated by the
    documented ownership rule above: sessions are served one at a time and the
    accessors belong to the thread that called `run()` after it returns.

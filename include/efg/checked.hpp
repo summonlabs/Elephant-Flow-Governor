@@ -20,6 +20,12 @@ using u8 = std::uint8_t;
 using u16 = std::uint16_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
+
+/// static_cast between types that are one and the same on some platforms and differ on others.
+template <typename To, typename From>
+[[nodiscard]] constexpr To convert_to(From value) noexcept {
+    return static_cast<To>(value);
+}
 using i64 = std::int64_t;
 
 /// Basis points: one ten-thousandth. 10000 == 1.0. Shares are integral so that
@@ -87,19 +93,16 @@ constexpr bool divmod128(u64 hi, u64 lo, u64 divisor, u64& quotient, u64& remain
     if (hi >= divisor) {
         return false;  // quotient would exceed 64 bits
     }
+    // The high limb is already below the divisor, so it is the first remainder and
+    // only the 64 bits of the low limb are still to be brought down.
     u64 q = 0;
     u64 r = hi;
-    for (int bit = 127; bit >= 0; --bit) {
-        const u64 next_bit = (bit >= 64) ? ((hi >> (bit - 64)) & 1ull) : ((lo >> bit) & 1ull);
+    for (int bit = 63; bit >= 0; --bit) {
         const u64 carry = r >> 63;  // bit shifted out of the remainder
-        r = ((r << 1) | next_bit) & std::numeric_limits<u64>::max();
+        r = (r << 1) | ((lo >> bit) & 1ull);
         if (carry != 0 || r >= divisor) {
             r -= divisor;
-            if (bit < 64) {
-                q |= (1ull << bit);
-            } else {
-                return false;  // quotient exceeded 64 bits
-            }
+            q |= (1ull << bit);
         }
     }
     quotient = q;

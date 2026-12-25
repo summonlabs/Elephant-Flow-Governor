@@ -67,18 +67,7 @@ ImpactAssessment compute_impact(const FlowMeasurements& measurements,
         out.rate_pressure = 0;
     }
 
-    if (measurements.capacity_known && measurements.resource_capacity != 0 &&
-        measurements.resource_reserved != 0) {
-        const BasisPoints reserved_share =
-            to_basis_points(measurements.resource_reserved, measurements.resource_capacity);
-        if (measurements.share_of_capacity > reserved_share) {
-            const BasisPoints above = measurements.share_of_capacity - reserved_share;
-            u64 excess = 0;
-            if (apply_basis_points(measurements.sustained_rate, above, excess)) {
-                out.excess_over_guarantee = excess;
-            }
-        }
-    }
+    out.excess_over_guarantee = volume_over_guarantee(measurements);
 
     out.protected_obligation_conflict =
         measurements.has_reservation || measurements.protection == ProtectionState::Protected ||

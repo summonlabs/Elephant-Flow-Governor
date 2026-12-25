@@ -10,6 +10,7 @@
 #ifndef EFG_POLICY_HPP
 #define EFG_POLICY_HPP
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 #include <vector>
@@ -183,6 +184,9 @@ struct PolicyDocument {
 
     [[nodiscard]] Status validate() const;
 
+    /// The canonical digest of the current content.
+    [[nodiscard]] u64 compute_digest() const;
+
     /// Compute and store the canonical digest. Must be called before submission.
     Status finalize();
 
@@ -205,9 +209,11 @@ void encode(ByteWriter& writer, const PolicyDocument& policy);
 /// scale. Callers cache this rather than recomputing it per evaluation.
 [[nodiscard]] StatusOr<RuleSet> effective_exit_rule(const PolicyDocument& policy);
 
-/// Scaled copy of a rule set used to synthesize an exit rule. Values are scaled
-/// down by the supplied basis points; class and boolean thresholds are preserved
-/// and only their direction is inverted where meaningful.
+/// Exit rule synthesized from a rule set, in the same shape. Instantaneous
+/// thresholds are scaled down by the supplied basis points, and scaled up below a
+/// negation, so that they are easier to meet than those of the rule set. History
+/// thresholds are left out; class and boolean tests stay only where they are an
+/// alternative or where nothing instantaneous stands beside them.
 [[nodiscard]] StatusOr<RuleSet> scale_rule_set(const RuleSet& rules, BasisPoints scale_bp);
 
 [[nodiscard]] std::string_view describe_threshold(const Threshold& threshold);

@@ -163,7 +163,8 @@ public:
     /// Record an intent. Idempotent on AttemptId.
     [[nodiscard]] StatusOr<GovernanceIntent> record(const GovernanceIntent& intent);
 
-    /// Change the state of a stored intent. Returns NotFound when absent.
+    /// Change the state of a stored intent. Returns NotFound when absent. A live
+    /// intent may become active or end; one that has ended keeps its state.
     Status transition(IntentId id, IntentState state, SuppressReason reason, Tick now);
 
     /// Revoke every live intent for one flow generation.
@@ -195,7 +196,11 @@ public:
 
     [[nodiscard]] const GovernanceIntent* find(IntentId id) const;
     [[nodiscard]] const GovernanceIntent* find_attempt(AttemptId attempt) const;
+    /// At most limits::kMaxIntentListPerFlow intents of one flow generation in
+    /// ascending identifier order: the live ones, then the most recently recorded.
     [[nodiscard]] std::vector<GovernanceIntent> for_flow(FlowId flow, Generation generation) const;
+    /// How many intents of one flow generation are retained, listed or not.
+    [[nodiscard]] std::size_t count_for_flow(FlowId flow, Generation generation) const;
     [[nodiscard]] std::vector<GovernanceIntent> live_intents() const;
     /// Every recorded intent in ascending identifier order.
     [[nodiscard]] std::vector<GovernanceIntent> all_intents() const;

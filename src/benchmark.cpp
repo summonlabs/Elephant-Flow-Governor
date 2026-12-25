@@ -5,6 +5,7 @@
 #include "efg/benchmark.hpp"
 
 #include <chrono>
+#include <limits>
 #include <string>
 
 #include "efg/text.hpp"
@@ -12,11 +13,11 @@
 namespace efg {
 
 Status PopulationSpec::validate() const {
-    const std::size_t population = mice + elephants;
-    if (population == 0) {
+    if (mice == 0 && elephants == 0) {
         return make_status(StatusCode::InvalidArgument, "population is empty");
     }
-    if (population > limits::kMaxBenchmarkPopulation) {
+    if (mice > limits::kMaxBenchmarkPopulation ||
+        elephants > limits::kMaxBenchmarkPopulation - mice) {
         return make_status(StatusCode::Oversized, "population exceeds the benchmark ceiling");
     }
     if (ticks == 0 || window_ticks == 0) {
@@ -62,6 +63,18 @@ Status PopulationSpec::validate() const {
     }
     if (protected_bp > kBasisPointsScale || abandon_bp > kBasisPointsScale) {
         return make_status(StatusCode::OutOfRange, "population ratios exceed 10000 basis points");
+    }
+    // Every product and sum the generators form from these figures has to fit: a
+    // wrapped capacity, volume or validity is a different population.
+    constexpr u64 kMax = std::numeric_limits<u64>::max();
+    if (ticks > kMax / 16u || ticks / window_ticks > kMax / limits::kMaxBenchmarkPopulation / 2u) {
+        return make_status(StatusCode::OutOfRange, "tick horizon is outside the supported range");
+    }
+    if (resource_capacity > kMax / kKiloTickScale) {
+        return make_status(StatusCode::OutOfRange, "resource capacity is outside the supported range");
+    }
+    if (elephant_rate_hi > kMax / kKiloTickScale || elephant_rate_hi > kMax / ticks) {
+        return make_status(StatusCode::OutOfRange, "elephant rate is outside the supported range");
     }
     return {};
 }
@@ -309,9 +322,10 @@ StatusOr<u64> run_once(const PopulationSpec& spec, GovernorConfig governor_confi
         kBenchmarkStartTick +
         (spec.sweep_after_ticks == 0 ? spec.ticks + 1 : spec.sweep_after_ticks);
     StatusOr<DecisionBatch> batch = governor.tick(final_tick);
-    if (batch.ok()) {
-        ++out.ticks;
+    if (!batch.ok()) {
+        return batch.status();  // without the sweep there are no final states to report
     }
+    ++out.ticks;
 
     for (const auto& key : governor.flow_keys()) {
         StatusOr<FlowClassification> classification =
@@ -350,7 +364,7 @@ StatusOr<u64> run_once(const PopulationSpec& spec, GovernorConfig governor_confi
         }
     }
 
-    out.flows = population;
+    out.flows = governor.flow_count();
     out.mice = spec.mice;
     out.elephants = spec.elephants;
     out.counters = governor.counters();

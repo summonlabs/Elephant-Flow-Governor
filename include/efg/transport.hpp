@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -134,6 +135,28 @@ private:
     Status status_{};
 };
 
+/// Ends waits on sockets from any thread without touching those sockets, so that
+/// their owner stays the only thread that uses and closes them. It is a loopback
+/// datagram socket connected to itself, which stays readable once raised.
+class WakeSignal {
+public:
+    WakeSignal() = default;
+    ~WakeSignal();
+
+    WakeSignal(const WakeSignal&) = delete;
+    WakeSignal& operator=(const WakeSignal&) = delete;
+
+    /// Create the socket. Until this has succeeded raise() has no effect.
+    Status open();
+    /// End every present and future wait. Safe from any thread.
+    void raise() const noexcept;
+
+    [[nodiscard]] std::uintptr_t native_handle() const noexcept { return socket_; }
+
+private:
+    std::uintptr_t socket_{std::numeric_limits<std::uintptr_t>::max()};
+};
+
 /// A connected, blocking, loopback stream. No timeout is ever applied: a peer
 /// that dies causes the operating system to report end of stream, and a peer that
 /// stalls is a defect rather than something to paper over with a watchdog.
@@ -162,16 +185,25 @@ public:
     Status shutdown_send();
     Status close();
 
+    /// Let a raised signal end every wait of this stream with ShuttingDown. The
+    /// signal must outlive the stream.
+    void wake_with(const WakeSignal& signal) noexcept { wake_ = signal.native_handle(); }
+
+    /// True when a read would not block: bytes, the end of the stream or an error
+    /// are waiting.
+    [[nodiscard]] bool input_waiting() const noexcept;
+
     [[nodiscard]] std::string peer() const;
 
     /// Adopt an already connected native socket handle. Public so that the
     /// loopback connect helper can construct a stream, but not part of the
     /// supported surface: the handle must be a valid, exclusively owned socket.
-    static constexpr std::uintptr_t kInvalidSocket = static_cast<std::uintptr_t>(~0ull);
+    static constexpr std::uintptr_t kInvalidSocket = std::numeric_limits<std::uintptr_t>::max();
     explicit TcpStream(std::uintptr_t socket) noexcept : socket_(socket) {}
 
 private:
     std::uintptr_t socket_{kInvalidSocket};
+    std::uintptr_t wake_{kInvalidSocket};
 };
 
 class TcpListener {
@@ -194,11 +226,16 @@ public:
     /// Accept one connection, blocking until a peer arrives or the listener fails.
     [[nodiscard]] StatusOr<TcpStream> accept();
 
+    /// Let a raised signal end a waiting accept() with ShuttingDown. The signal
+    /// must outlive the listener.
+    Status wake_with(const WakeSignal& signal);
+
     Status close();
 
 private:
-    static constexpr std::uintptr_t kInvalidSocket = static_cast<std::uintptr_t>(~0ull);
+    static constexpr std::uintptr_t kInvalidSocket = std::numeric_limits<std::uintptr_t>::max();
     std::uintptr_t socket_{kInvalidSocket};
+    std::uintptr_t wake_{kInvalidSocket};
     u16 bound_port_{0};
 };
 

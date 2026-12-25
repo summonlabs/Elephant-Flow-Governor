@@ -138,7 +138,8 @@ public:
     /// Open for append. Creates the file (and its parent directory) when absent.
     /// An existing file with a damaged header is refused, not repaired.
     [[nodiscard]] static StatusOr<Journal> open(const std::filesystem::path& path,
-                                                Options options = {});
+                                                Options options);
+    [[nodiscard]] static StatusOr<Journal> open(const std::filesystem::path& path);
 
     [[nodiscard]] bool is_open() const noexcept { return file_ != nullptr; }
     [[nodiscard]] u64 sequence() const noexcept { return sequence_; }
@@ -181,11 +182,23 @@ public:
     static constexpr std::size_t kRecordHeaderSize = 20;
 
 private:
+    // The store marks its own steps and takes a record back that the governor
+    // refused; nobody else may move the end of the journal.
+    friend class DurableGovernor;
+
+    Status append_record(RecordType type, std::span<const std::byte> payload, bool durable,
+                         bool bounded);
+    Status rewind(u64 size, u64 sequence);
+    Status cut_tail();
+
     std::filesystem::path path_{};
     void* file_{nullptr};
     Options options_{};
     u64 sequence_{0};
+    // End of the last accepted record. Anything behind it belongs to no record.
     u64 size_bytes_{0};
+    bool torn_tail_{false};
+    bool failed_write_{false};
 };
 
 /// Crash safe snapshot file: written to a sibling temporary, forced to stable
@@ -198,11 +211,13 @@ public:
     };
 
     [[nodiscard]] static Status write_atomic(const std::filesystem::path& path,
-                                             std::span<const std::byte> payload,
-                                             Options options = {});
+                                             std::span<const std::byte> payload, Options options);
+    [[nodiscard]] static Status write_atomic(const std::filesystem::path& path,
+                                             std::span<const std::byte> payload);
 
     [[nodiscard]] static StatusOr<std::vector<std::byte>> read(const std::filesystem::path& path,
-                                                              Options options = {});
+                                                              Options options);
+    [[nodiscard]] static StatusOr<std::vector<std::byte>> read(const std::filesystem::path& path);
 };
 
 /// A governor plus the durable store that backs it.
@@ -243,15 +258,24 @@ public:
     Status record_path(const PathDescriptor& path);
     [[nodiscard]] StatusOr<FlowDecision> record_evidence(const FlowSample& sample);
     [[nodiscard]] StatusOr<DecisionBatch> record_tick(Tick now);
+    /// Durably record that a tracked flow generation ended. A flow generation
+    /// that is not tracked is refused and leaves no record.
+    Status record_completion(FlowId flow, Generation generation, Tick at);
 
     Status compact_snapshot();
     Status close();
 
 private:
-    [[nodiscard]] Status replay_into_governor(Tick recovery_tick);
+    [[nodiscard]] Status ready() const;
+    [[nodiscard]] Status replay_into_governor(Tick recovery_tick, u64 covered_records);
+    [[nodiscard]] Status commit_record(RecordType type, std::span<const std::byte> payload,
+                                       const std::function<Status()>& apply);
+    [[nodiscard]] Status mark_incarnation();
+    void compact_if_due();
     [[nodiscard]] StatusOr<std::vector<std::byte>> encode_snapshot() const;
 
     Options options_{};
+    BootIdentity boot_{};
     std::unique_ptr<Governor> governor_{};
     Journal journal_{};
     RecoveryReport report_{};

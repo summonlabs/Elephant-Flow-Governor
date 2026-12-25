@@ -20,7 +20,12 @@ int run(int argc, char** argv) {
     const Args args(argc, argv);
     if (args.has("help")) {
         std::fputs(Args::usage().c_str(), stdout);
-        return 0;
+        return finish_output().ok() ? 0 : 5;
+    }
+    if (!args.check({"max-flows", "samples-per-flow", "max-gap", "classification-validity",
+                     "intent-duration", "history", "boot", "epoch", "explain", "report"})
+             .ok()) {
+        return 2;
     }
 
     ScenarioSpec spec = scenario_from_args(args);
@@ -38,6 +43,12 @@ int run(int argc, char** argv) {
     config.classification_validity_ticks = args.get_u64("classification-validity", 512);
     config.intent_duration_ticks = args.get_u64("intent-duration", 64);
     config.max_history_per_flow = args.get_size("history", limits::kMaxHistoryPerFlow);
+
+    validated = config.validate();
+    if (!validated.ok()) {
+        std::fprintf(stderr, "configuration is invalid: %s\n", validated.to_string().c_str());
+        return 2;
+    }
 
     Governor governor(config);
     BootIdentity boot;
@@ -93,11 +104,14 @@ int run(int argc, char** argv) {
         return 4;
     }
 
-    const GovernorCounters& counters = governor.counters();
+    // Text and report describe one moment, the end of the sweep. An explanation is
+    // a live evaluation and moves the counters and the digest on.
+    const GovernorCounters counters = governor.counters();
+    const StatusOr<u64> digest = decision_digest(governor);
     std::string summary;
     summary.append("population: SYNTHETIC\n");
     summary.append("flows=");
-    append_u64(summary, static_cast<u64>(governor.flow_count()));
+    append_u64(summary, governor.flow_count());
     summary.append(" evidence_accepted=");
     append_u64(summary, counters.evidence_accepted);
     summary.append(" evidence_rejected=");
@@ -144,7 +158,6 @@ int run(int argc, char** argv) {
         ++explained;
     }
 
-    const StatusOr<u64> digest = decision_digest(governor);
     std::string tail{"decision_digest="};
     append_u64(tail, digest.ok() ? digest.value() : 0);
     tail.push_back('\n');
@@ -155,7 +168,7 @@ int run(int argc, char** argv) {
         std::string report = render_benchmark_json(BenchmarkResult{});
         report.clear();
         report.append("{\n  \"population_kind\": \"SYNTHETIC\",\n  \"flows\": ");
-        append_u64(report, static_cast<u64>(governor.flow_count()));
+        append_u64(report, governor.flow_count());
         report.append(",\n  \"decisions\": ");
         append_u64(report, counters.decisions);
         report.append(",\n  \"elephant_decisions\": ");
@@ -178,6 +191,11 @@ int run(int argc, char** argv) {
             std::fprintf(stderr, "report could not be written: %s\n", written.to_string().c_str());
             return 5;
         }
+    }
+    const Status printed = finish_output();
+    if (!printed.ok()) {
+        std::fprintf(stderr, "%s\n", printed.to_string().c_str());
+        return 5;
     }
     return 0;
 }

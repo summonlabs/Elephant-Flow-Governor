@@ -162,7 +162,8 @@ public:
     Governor& operator=(Governor&&) = delete;
 
     // --- Incarnation -------------------------------------------------------
-    void set_incarnation(BootIdentity boot) noexcept { incarnation_.boot = boot; }
+    /// Installing another incarnation fences every live intent of the old one.
+    void set_incarnation(BootIdentity boot) noexcept;
     [[nodiscard]] const BootIdentity& boot() const noexcept { return incarnation_.boot; }
     [[nodiscard]] Tick last_tick() const noexcept { return last_tick_; }
     [[nodiscard]] const GovernorConfig& config() const noexcept { return config_; }
@@ -173,6 +174,13 @@ public:
     Status submit_path(PathDescriptor descriptor);
     [[nodiscard]] StatusOr<FlowDecision> submit_evidence(const FlowSample& sample);
     Status complete_flow(FlowId flow, Generation generation, Tick at);
+
+    /// Withdraw the authority that rests on one replaced publisher incarnation.
+    /// Every elephant whose latest evidence came from it is suspended at once and
+    /// its live intents are fenced and counted in `fenced`. Confirmations that
+    /// incarnation earned for other flows are dropped. An absent publisher
+    /// identifier means every publisher with that boot.
+    Status fence_publisher(PublisherId publisher, BootId publisher_boot, Tick now, u64& fenced);
 
     // --- Deterministic sweeps ---------------------------------------------
     [[nodiscard]] StatusOr<DecisionBatch> tick(Tick now);
@@ -208,7 +216,13 @@ public:
     /// historical: they are re-marked Suspended, their authority is dropped and
     /// live intents are fenced. Nothing about liveness, telemetry freshness or
     /// publisher authority is resurrected.
+    /// A refused restore leaves this governor as it was.
     Status deserialize(ByteReader& reader, Tick now);
+
+    /// To be called once after journalled input was replayed into this governor.
+    /// Decisions reached by the replay are history like restored ones: they are
+    /// demoted to Suspended and their live intents are fenced.
+    Status revalidate_after_replay(Tick now);
 
     /// Drop every retained record and return accounting to a pristine baseline.
     void reset() noexcept;
@@ -228,18 +242,25 @@ private:
         bool bound_elephant{false};
         bool bound{false};
         Tick completed_tick{0};
+        /// Intents of this flow that are live, or suppressed in an open window.
+        std::vector<IntentId> standing_intents{};
+        /// Already counted as an elephant that has to be revalidated.
+        bool revalidation_counted{false};
     };
 
     using FlowKey = std::pair<FlowId, Generation>;
 
     struct BindingEntry {
         bool elephant{false};
+        bool governable{false};
         BasisPoints share{0};
     };
 
     struct ResourceAggregate {
         u32 flows{0};
         u32 elephants{0};
+        /// Elephants that are not protected, so that an intent may target them.
+        u32 governable{0};
         u64 elephant_share_sum{0};
     };
 
@@ -255,8 +276,18 @@ private:
                                                 bool& suspend) const;
     void update_index(const FlowKey& key, FlowRecord& record);
     Status invalidate_all_authority(Tick now, ReasonCode reason);
+    /// Record the transition of one classification to Suspended outside an
+    /// evaluation. The caller updates counters, index and intents.
+    Status suspend_record(FlowRecord& record, Tick now, ReasonCode reasons);
+    /// Fence every live intent whose authority vector no longer matches.
+    Status fence_moved_intents();
+    Status fence_suspended_intents(u64& fenced);
+    [[nodiscard]] bool superseded(const FlowRecord& record) const;
+    [[nodiscard]] static bool classification_expired(const FlowRecord& record, Tick now);
+    Status restore_state(ByteReader& reader, Tick now);
     Status resume_after_restore(Tick now);
     [[nodiscard]] bool evict_one_completed_flow();
+    void evict(std::map<FlowKey, FlowRecord>::iterator victim);
 
     GovernorConfig config_{};
     GovernorIncarnation incarnation_{};

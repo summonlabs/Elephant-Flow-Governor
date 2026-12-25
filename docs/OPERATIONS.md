@@ -75,6 +75,7 @@ The directory holds:
 | `journal.efgj` | Append-only, length-prefixed, CRC-32C checked records |
 | `snapshot.efgs` | Crash-safe compaction artifact, written to a temporary then renamed |
 | `snapshot.efgs.tmp` | Only present if a snapshot write was interrupted; safe to delete |
+| `journal.efgj.tmp` | Only present if the creation of the journal was interrupted; safe to delete |
 
 A restart must use a boot identity distinct from the stored one and an epoch
 beyond it. The runtime refuses anything else rather than repairing it.

@@ -23,11 +23,17 @@
 #ifndef EFG_CLUSTER_HPP
 #define EFG_CLUSTER_HPP
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "efg/checked.hpp"
@@ -116,8 +122,14 @@ public:
     /// after it returns. stop() is the one exception and is safe from any thread.
     Status run();
 
-    /// Request termination. Safe to call from another thread.
+    /// Request termination. Safe to call from another thread, also while run()
+    /// waits for a connection or for a silent peer. The session being served is
+    /// fenced with ShuttingDown.
     Status stop();
+
+    /// Sweep at the supplied tick and return what lost its authority. With a store
+    /// the sweep is journalled like every other input. Call it after run().
+    [[nodiscard]] StatusOr<DecisionBatch> sweep(Tick now);
 
     [[nodiscard]] const std::vector<SessionOutcome>& sessions() const noexcept { return sessions_; }
     [[nodiscard]] const std::vector<WorkerRecord>& workers() const noexcept { return workers_; }
@@ -145,7 +157,10 @@ public:
 private:
     explicit Coordinator(CoordinatorConfig config);
 
+    [[nodiscard]] Status open_listener();
+    [[nodiscard]] Status serve_sessions();
     [[nodiscard]] Status serve_one();
+    [[nodiscard]] Status supersede(WorkerRecord& record, SessionOutcome& outcome);
     [[nodiscard]] Status handle_hello(TcpStream& stream, Frame& frame, SessionOutcome& outcome,
                                       WorkerRecord*& record, bool& fenced);
     [[nodiscard]] Status handle_stream(TcpStream& stream, SessionOutcome& outcome);
@@ -158,6 +173,7 @@ private:
 
     CoordinatorConfig config_{};
     BootIdentity boot_{};
+    WakeSignal wake_{};
     TcpListener listener_{};
     u16 port_{0};
     Governor inline_governor_{};
@@ -165,11 +181,17 @@ private:
     Governor* governor_{nullptr};
     std::vector<SessionOutcome> sessions_{};
     std::vector<WorkerRecord> workers_{};
-    std::vector<u64> seen_nonces_{};
+    std::unordered_set<u64> seen_nonces_{};
+    /// Boots that a newer incarnation of the same worker replaced. They never return.
+    std::set<std::pair<BootId, WorkerId>> superseded_boots_{};
+    /// Publisher identities used in the evidence of the current boot of each worker.
+    std::map<WorkerId, std::set<PublisherId>> publishers_{};
     Tick last_tick_{0};
     u64 session_sequence_{0};
     WorkerId next_worker_id_{};
-    bool stop_requested_{false};
+    std::atomic<bool> stop_requested_{false};
+    /// Set by whoever owns the listener: run() while it serves, otherwise stop().
+    std::atomic<bool> serving_{false};
     bool listening_{false};
 };
 
@@ -221,6 +243,7 @@ private:
     explicit Worker(WorkerConfig config);
 
     [[nodiscard]] Status send(FrameType type, std::span<const std::byte> payload);
+    [[nodiscard]] Status receive(Frame& out, std::string_view fenced_message);
     [[nodiscard]] Status flush_internal();
 
     WorkerConfig config_{};

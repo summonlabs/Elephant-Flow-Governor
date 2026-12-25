@@ -9,6 +9,7 @@
 
 #include "efg/service.hpp"
 
+#include <system_error>
 #include <utility>
 
 namespace efg {
@@ -22,6 +23,8 @@ std::string_view to_string(ServiceState state) noexcept {
     }
     return "idle";
 }
+
+GovernorService::GovernorService() : GovernorService(Config{}) {}
 
 GovernorService::GovernorService(Config config) : config_(config), governor_(config.governor) {
     if (config_.queue_capacity == 0) {
@@ -39,26 +42,25 @@ GovernorService::~GovernorService() {
 }
 
 Status GovernorService::start(DecisionSink sink) {
-    {
-        std::lock_guard<std::mutex> guard(mu_);
-        if (state_ == ServiceState::Running || state_ == ServiceState::Stopping) {
-            return make_status(StatusCode::AlreadyExists, "service is already running");
-        }
-        if (worker_.joinable()) {
-            return make_status(StatusCode::Busy, "previous worker thread has not been joined");
-        }
-        queue_.clear();
-        queue_high_water_ = 0;
-        accepting_ = true;
-        drain_ = true;
-        state_ = ServiceState::Running;
+    std::lock_guard<std::mutex> guard(mu_);
+    if (state_ == ServiceState::Running || state_ == ServiceState::Stopping) {
+        return make_status(StatusCode::AlreadyExists, "service is already running");
     }
-    // The thread is created after the state transition and after the lock is
-    // released, so there is no window in which the worker observes a partial
-    // service state or blocks on a mutex its creator still holds.
-    worker_ = std::thread([this, sink = std::move(sink)]() mutable {
-        worker_main(std::move(sink));
-    });
+    // The thread and the state change under one lock, so a stop() that sees a
+    // running service also sees the thread it has to join. The worker takes the
+    // lock first of all and therefore never observes a partial service state.
+    try {
+        worker_ = std::thread([this, sink = std::move(sink)]() mutable {
+            worker_main(std::move(sink));
+        });
+    } catch (const std::system_error&) {
+        return make_status(StatusCode::Busy, "worker thread could not be created");
+    }
+    queue_.clear();
+    queue_high_water_ = 0;
+    accepting_ = true;
+    drain_ = true;
+    state_ = ServiceState::Running;
     return {};
 }
 
@@ -137,16 +139,11 @@ void GovernorService::worker_main(DecisionSink sink) {
         // governor is therefore touched by exactly one thread, and a decision
         // sink is free to call back into stats() or queue_depth().
         process_request(request, sink);
-
-        std::lock_guard<std::mutex> guard(mu_);
-        if (queue_.empty()) {
-            cv_idle_.notify_all();
-        }
     }
 
+    // The call that joins this thread reports the service as stopped.
     std::lock_guard<std::mutex> guard(mu_);
-    state_ = ServiceState::Stopped;
-    cv_idle_.notify_all();
+    worker_id_ = std::thread::id{};
     cv_not_full_.notify_all();
 }
 
@@ -206,62 +203,50 @@ void GovernorService::invoke_sink(const DecisionSink& sink, const FlowDecision& 
     }
 }
 
-Status GovernorService::stop() {
-    bool already_stopped = false;
+Status GovernorService::stop() { return shut_down(false); }
+
+Status GovernorService::cancel() { return shut_down(true); }
+
+Status GovernorService::shut_down(bool discard_pending) {
+    std::thread worker;
     {
-        std::lock_guard<std::mutex> guard(mu_);
+        std::unique_lock<std::mutex> lock(mu_);
         accepting_ = false;
-        drain_ = true;
+        drain_ = !discard_pending;
         if (state_ == ServiceState::Running) {
             state_ = ServiceState::Stopping;
         }
-        if (state_ == ServiceState::Idle) {
-            already_stopped = true;
+        if (discard_pending) {
+            cancelled_ += queue_.size();
+            queue_.clear();
+            cv_not_full_.notify_all();
         }
         cv_not_empty_.notify_all();
+        if (on_worker_thread()) {
+            return make_status(StatusCode::Busy, "a decision sink cannot join its own worker");
+        }
+        if (!worker_.joinable()) {
+            // Nothing runs, or another call is already joining: its end is this call's end too.
+            cv_idle_.wait(lock, [this]() { return state_ != ServiceState::Stopping; });
+            if (discard_pending && state_ == ServiceState::Idle) {
+                state_ = ServiceState::Stopped;
+            }
+            return {};
+        }
+        // Exactly one caller takes the thread, so it is joined exactly once.
+        worker = std::move(worker_);
     }
-    cv_not_empty_.notify_all();
 
     // Joining happens with no lock held, so the worker can always reach the
     // predicate it is waiting on and complete its shutdown handshake.
-    if (worker_.joinable()) {
-        worker_.join();
-    }
-    {
-        std::lock_guard<std::mutex> guard(mu_);
-        if (!already_stopped || state_ == ServiceState::Stopping) {
-            state_ = ServiceState::Stopped;
-        }
-        queue_.clear();
-        queue_high_water_ = 0;
-        accepting_ = false;
-    }
-    return {};
-}
-
-Status GovernorService::cancel() {
-    {
-        std::lock_guard<std::mutex> guard(mu_);
-        accepting_ = false;
-        drain_ = false;
-        if (state_ == ServiceState::Running) {
-            state_ = ServiceState::Stopping;
-        }
-        cancelled_ += static_cast<u64>(queue_.size());
-        queue_.clear();
-        cv_not_empty_.notify_all();
-        cv_not_full_.notify_all();
-    }
-
-    if (worker_.joinable()) {
-        worker_.join();
-    }
+    worker.join();
     {
         std::lock_guard<std::mutex> guard(mu_);
         state_ = ServiceState::Stopped;
         queue_.clear();
         queue_high_water_ = 0;
     }
+    cv_idle_.notify_all();
     return {};
 }
 
@@ -277,11 +262,11 @@ std::size_t GovernorService::queue_depth() const {
 
 ServiceStats GovernorService::stats() const {
     ServiceStats out;
-    {
-        std::lock_guard<std::mutex> guard(mu_);
-        out.queue_depth = queue_.size();
-        out.queue_high_water = queue_high_water_;
-    }
+    // Everything is read under the lock that admits and removes requests, so a
+    // request is never reported as queued and as processed at the same time.
+    std::lock_guard<std::mutex> guard(mu_);
+    out.queue_depth = queue_.size();
+    out.queue_high_water = queue_high_water_;
     out.submitted = submitted_.load();
     out.processed = processed_.load();
     out.rejected_full = rejected_full_.load();

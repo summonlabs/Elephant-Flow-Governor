@@ -47,11 +47,17 @@ enum class ServiceState : std::uint8_t {
 
 [[nodiscard]] std::string_view to_string(ServiceState state) noexcept;
 
+// One kind is named after a type of this namespace, so the enumeration is declared in a scope of
+// its own; it stays a member of efg.
+inline namespace request_kinds {
+
 enum class RequestKind : std::uint8_t {
     Evidence = 0,
     Tick = 1,
     Completion = 2,
 };
+
+}  // inline namespace request_kinds
 
 struct ServiceRequest {
     RequestKind kind{RequestKind::Evidence};
@@ -88,7 +94,8 @@ public:
         GovernorConfig governor{};
     };
 
-    explicit GovernorService(Config config = {});
+    GovernorService();
+    explicit GovernorService(Config config);
     ~GovernorService();
 
     GovernorService(const GovernorService&) = delete;
@@ -105,7 +112,9 @@ public:
     Status submit_tick(Tick now);
 
     /// Stop accepting work, let every accepted request complete, then join.
-    /// Returns once the governor's accounting is back at a valid baseline.
+    /// Returns once the governor's accounting is back at a valid baseline, also
+    /// when several threads stop at once. Called from a decision sink it only
+    /// requests the stop and returns Busy: a worker cannot join itself.
     Status stop();
 
     /// Stop accepting work, discard pending requests, then join. Requests already
@@ -121,12 +130,16 @@ public:
     [[nodiscard]] Governor& governor() noexcept { return governor_; }
     [[nodiscard]] const Governor& governor() const noexcept { return governor_; }
 
-    [[nodiscard]] bool worker_running() const noexcept { return worker_.joinable(); }
+    [[nodiscard]] bool worker_running() const noexcept {
+        const ServiceState current = state();
+        return current == ServiceState::Running || current == ServiceState::Stopping;
+    }
     [[nodiscard]] bool on_worker_thread() const noexcept {
-        return std::this_thread::get_id() == worker_id_;
+        return std::this_thread::get_id() == worker_id_.load();
     }
 
 private:
+    [[nodiscard]] Status shut_down(bool discard_pending);
     void worker_main(DecisionSink sink);
     void process_request(ServiceRequest& request, const DecisionSink& sink);
     void invoke_sink(const DecisionSink& sink, const FlowDecision& decision);
@@ -145,7 +158,7 @@ private:
 
     Governor governor_{};
     std::thread worker_{};
-    std::thread::id worker_id_{};
+    std::atomic<std::thread::id> worker_id_{};
 
     // Counters touched only by the worker thread; published through atomics so
     // that stats() reads them without ever taking a lock the worker needs.

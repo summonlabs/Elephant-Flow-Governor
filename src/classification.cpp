@@ -5,6 +5,7 @@
 #include "efg/classification.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace efg {
 
@@ -170,6 +171,26 @@ Status ClassificationHistory::record(const ClassificationTransition& transition)
         ++folded_count_;
     }
     entries_.push_back(transition);
+    return {};
+}
+
+Status ClassificationHistory::restore(const std::vector<ClassificationTransition>& entries,
+                                      u64 digest, u64 folded_count) {
+    if (folded_count != 0 && entries.empty()) {
+        return make_status(StatusCode::Corrupt,
+                           "stored history folded transitions but retained none");
+    }
+    ClassificationHistory restored(max_entries_);
+    for (const ClassificationTransition& transition : entries) {
+        EFG_TRY(restored.record(transition));
+    }
+    if (folded_count == 0 && restored.digest_ != digest) {
+        return make_status(StatusCode::IntegrityFailure,
+                           "stored classification history digest does not match");
+    }
+    restored.digest_ = digest;
+    restored.folded_count_ = saturating_add(restored.folded_count_, folded_count);
+    *this = std::move(restored);
     return {};
 }
 

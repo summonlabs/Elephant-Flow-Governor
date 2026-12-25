@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <map>
+#include <utility>
 #include <vector>
 
 #include "efg/checked.hpp"
@@ -82,11 +83,16 @@ public:
 
     [[nodiscard]] std::vector<ResourceId> resources() const;
 
-    void clear() noexcept { entries_.clear(); }
+    void clear() noexcept {
+        entries_.clear();
+        swept_.clear();
+    }
 
 private:
     Limits limits_{};
     std::map<ResourceId, ResourceCapacity> entries_;
+    /// Generation and issue tick of the last snapshot that expired, per resource.
+    std::map<ResourceId, std::pair<Generation, Tick>> swept_;
 };
 
 }  // namespace efg

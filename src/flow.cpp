@@ -123,6 +123,10 @@ Status FlowSample::validate() const {
         return make_status(StatusCode::Expired,
                            "evidence validity expires before the observed span ends");
     }
+    if (service_class > ServiceClass::Control || protection > ProtectionState::NonPreemptible) {
+        return make_status(StatusCode::InvalidArgument,
+                           "service class or protection state is not recognized");
+    }
     if (priority.known() && priority.level() > Priority::kMaxLevel) {
         return make_status(StatusCode::OutOfRange, "priority level is outside the supported range");
     }
@@ -168,6 +172,12 @@ Status FlowLedger::check_order(const FlowSample& sample) const {
             return make_status(StatusCode::ContradictoryEvidence,
                                "contiguous window volume disagrees with the cumulative delta");
         }
+    } else if (sample.cumulative_bytes >= last_cumulative_ &&
+               sample.cumulative_bytes - last_cumulative_ < sample.window_bytes) {
+        // Across a discontinuity the delta may exceed the window volume, because
+        // nobody observed the hole. It can never be smaller.
+        return make_status(StatusCode::ContradictoryEvidence,
+                           "window volume exceeds the cumulative volume added since the last window");
     }
     return {};
 }
@@ -206,6 +216,15 @@ StatusOr<AppendOutcome> FlowLedger::append(const FlowSample& sample) {
                            "cumulative volume regressed inside one measurement window");
     }
 
+    // Every refusal comes before the first change: a refused window must not cost
+    // the ledger the epoch it already holds.
+    if (limits_.max_bytes_per_window != 0 && sample.window_bytes > limits_.max_bytes_per_window) {
+        return make_status(StatusCode::Oversized, "window volume exceeds the configured ceiling");
+    }
+    if (limits_.max_cumulative_bytes != 0 && sample.cumulative_bytes > limits_.max_cumulative_bytes) {
+        return make_status(StatusCode::Oversized, "cumulative volume exceeds the configured ceiling");
+    }
+
     // Every discontinuity starts a new measurement epoch. The retained windows
     // must form one contiguous run, otherwise a rate would be computed across a
     // boundary that no evidence covers.
@@ -229,14 +248,10 @@ StatusOr<AppendOutcome> FlowLedger::append(const FlowSample& sample) {
             if (moved_path) {
                 path_changed_ = true;
             }
+        } else {
+            // The retained run starts behind the gap, and this window continues it.
+            gap_detected_ = false;
         }
-    }
-
-    if (limits_.max_bytes_per_window != 0 && sample.window_bytes > limits_.max_bytes_per_window) {
-        return make_status(StatusCode::Oversized, "window volume exceeds the configured ceiling");
-    }
-    if (limits_.max_cumulative_bytes != 0 && sample.cumulative_bytes > limits_.max_cumulative_bytes) {
-        return make_status(StatusCode::Oversized, "cumulative volume exceeds the configured ceiling");
     }
 
     if (samples_.size() >= limits_.max_samples) {
@@ -325,8 +340,8 @@ StatusOr<FlowMeasurements> derive_measurements(std::span<const FlowSample> sampl
     out.observed = TickSpan{first.span.begin, last.span.end};
     out.duration_ticks = out.observed.length();
     out.cumulative_bytes = last.cumulative_bytes;
-    out.sample_count = static_cast<u64>(samples.size());
-    out.window_count = static_cast<u64>(samples.size());
+    out.sample_count = samples.size();
+    out.window_count = samples.size();
     out.dropped_windows = dropped_windows;
     out.gap_detected = gap_detected;
     out.completed = completed;
@@ -394,6 +409,18 @@ StatusOr<FlowMeasurements> derive_measurements(std::span<const FlowSample> sampl
                           out.service_class != ServiceClass::Unknown &&
                           out.protection != ProtectionState::Unknown && out.priority.known();
     return out;
+}
+
+u64 volume_over_guarantee(const FlowMeasurements& measurements) {
+    u64 guaranteed = 0;
+    if (!measurements.capacity_known ||
+        !mul_div(measurements.resource_reserved, measurements.duration_ticks, kKiloTickScale,
+                 guaranteed)) {
+        return 0;
+    }
+    return measurements.retained_window_bytes > guaranteed
+               ? measurements.retained_window_bytes - guaranteed
+               : 0;
 }
 
 u64 FlowMeasurements::digest() const {

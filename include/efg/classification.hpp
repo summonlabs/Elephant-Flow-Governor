@@ -170,6 +170,12 @@ public:
 
     Status record(const ClassificationTransition& transition);
 
+    /// Take over a stored history. The entries must form one chain. Without folded
+    /// transitions the digest is recomputed and compared; with folded transitions
+    /// it is taken over, because what was folded is no longer there to replay.
+    Status restore(const std::vector<ClassificationTransition>& entries, u64 digest,
+                   u64 folded_count);
+
     [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
     [[nodiscard]] u64 folded_count() const noexcept { return folded_count_; }
     [[nodiscard]] u64 digest() const noexcept { return digest_; }

@@ -4,9 +4,12 @@
 
 #include "efg/cluster.hpp"
 
-#include <algorithm>
-#include <cstdio>
+#include <array>
+#include <chrono>
+#include <fstream>
 #include <string>
+#include <system_error>
+#include <thread>
 
 #include "efg/codec.hpp"
 #include "efg/text.hpp"
@@ -14,7 +17,6 @@
 namespace efg {
 namespace {
 
-constexpr std::size_t kMaxNonceHistory = 4096;
 constexpr char kNewline = static_cast<char>(10);
 
 Status read_fence(std::span<const std::byte> payload, FenceReason& reason, std::string& detail) {
@@ -33,6 +35,26 @@ Status read_fence(std::span<const std::byte> payload, FenceReason& reason, std::
 void append_fence(ByteWriter& writer, FenceReason reason, std::string_view detail) {
     writer.write_u16(static_cast<u16>(reason));
     writer.write_string(detail);
+}
+
+/// The store could not keep an input. That is no verdict about the input itself.
+bool is_store_failure(StatusCode code) {
+    return code == StatusCode::IoError || code == StatusCode::Closed;
+}
+
+bool connection_lost(StatusCode code) {
+    return code == StatusCode::Closed || code == StatusCode::IoError;
+}
+
+FenceReason fence_reason(StatusCode code, FenceReason fallback) {
+    switch (code) {
+        case StatusCode::Oversized: return FenceReason::FrameOversized;
+        case StatusCode::Truncated:
+        case StatusCode::InvalidArgument: return FenceReason::FrameMalformed;
+        case StatusCode::IoError:
+        case StatusCode::Closed: return FenceReason::ShuttingDown;
+        default: return fallback;
+    }
 }
 
 }  // namespace
@@ -102,7 +124,11 @@ StatusOr<std::unique_ptr<Coordinator>> Coordinator::create(const CoordinatorConf
         config.limits.max_payload > limits::kMaxFramePayload) {
         return make_status(StatusCode::OutOfRange, "frame ceiling is outside the supported range");
     }
+    if (config.limits.max_batch == 0 || config.limits.max_batch > limits::kMaxEvidenceBatch) {
+        return make_status(StatusCode::OutOfRange, "batch ceiling is outside the supported range");
+    }
     std::unique_ptr<Coordinator> coordinator{new Coordinator(config)};
+    EFG_TRY(coordinator->wake_.open());
 
     if (!config.store_directory.empty()) {
         DurableGovernor::Options options;
@@ -130,6 +156,16 @@ StatusOr<std::unique_ptr<Coordinator>> Coordinator::create(const CoordinatorConf
         }
     }
     for (const ResourceCapacity& capacity : config.capacities) {
+        // After a restart the store already holds the snapshot under the name of the previous
+        // coordinator incarnation. The same content is the same evidence, not a contradiction.
+        const ResourceCapacity* held = coordinator->governor_->capacities().find(capacity.resource);
+        if (held != nullptr) {
+            ResourceCapacity same = capacity;
+            same.provenance = held->provenance;
+            if (same.digest() == held->digest()) {
+                continue;
+            }
+        }
         Status status = coordinator->store_ != nullptr
                             ? coordinator->store_->record_capacity(capacity)
                             : coordinator->governor_->submit_capacity(capacity);
@@ -149,6 +185,15 @@ StatusOr<std::unique_ptr<Coordinator>> Coordinator::create(const CoordinatorConf
 }
 
 Status Coordinator::listen() {
+    if (serving_.exchange(true)) {
+        return make_status(StatusCode::Busy, "coordinator is already serving");
+    }
+    const Status status = open_listener();
+    serving_ = false;
+    return status;
+}
+
+Status Coordinator::open_listener() {
     if (listening_) {
         return make_status(StatusCode::AlreadyExists, "coordinator is already listening");
     }
@@ -156,6 +201,7 @@ Status Coordinator::listen() {
     if (!listener.ok()) {
         return listener.status();
     }
+    EFG_TRY(listener.value().wake_with(wake_));
     listener_ = std::move(listener.value());
     port_ = listener_.bound_port();
     listening_ = true;
@@ -164,11 +210,21 @@ Status Coordinator::listen() {
 
 Status Coordinator::stop() {
     stop_requested_ = true;
-    if (listening_) {
-        (void)listener_.close();
-        listening_ = false;
+    wake_.raise();
+    // Every socket is closed by the thread that uses it. While run() serves it closes the
+    // listener itself on the way out; otherwise nobody uses it and it is closed here.
+    if (!serving_.exchange(true)) {
+        if (listening_) {
+            (void)listener_.close();
+            listening_ = false;
+        }
+        serving_ = false;
     }
     return {};
+}
+
+StatusOr<DecisionBatch> Coordinator::sweep(Tick now) {
+    return store_ != nullptr ? store_->record_tick(now) : governor_->tick(now);
 }
 
 WorkerRecord* Coordinator::find_worker(WorkerId id) {
@@ -197,6 +253,29 @@ Status Coordinator::fence_session(TcpStream& stream, SessionOutcome& outcome, Fe
     FrameCodec codec(FrameCodec::Limits{config_.limits.max_payload});
     (void)write_frame(stream, codec, frame);
     (void)stream.shutdown_send();
+    // Closing a socket that holds unread bytes resets the connection, and a reset discards the
+    // fence the peer has not read yet. What it still sends is thrown away until it has closed its
+    // own end, as every worker does once it has read the fence.
+    std::array<std::byte, 4096> ignored{};
+    std::size_t received = 0;
+    while (!stop_requested_ && stream.read_some(ignored, received).ok()) {
+    }
+    return {};
+}
+
+Status Coordinator::supersede(WorkerRecord& record, SessionOutcome& outcome) {
+    const auto published = publishers_.find(record.worker);
+    if (published != publishers_.end()) {
+        for (const PublisherId publisher : published->second) {
+            u64 fenced = 0;
+            EFG_TRY(governor_->fence_publisher(publisher, record.boot, last_tick_, fenced));
+            outcome.intents_fenced += fenced;
+        }
+        publishers_.erase(published);
+    }
+    superseded_boots_.insert({record.boot, record.worker});
+    record.outcome = "superseded_by_new_boot";
+    record.fences += 1;
     return {};
 }
 
@@ -210,9 +289,10 @@ Status Coordinator::handle_hello(TcpStream& stream, Frame& frame, SessionOutcome
     u64 nonce = 0;
     std::string label;
     if (!reader.read_u64(requested_worker) || !reader.read_u64(boot) || !reader.read_u64(epoch) ||
-        !reader.read_u64(nonce) || !reader.read_string(limits::kMaxNameBytes, label)) {
+        !reader.read_u64(nonce) || !reader.read_string(limits::kMaxNameBytes, label) ||
+        !reader.at_end()) {
         EFG_TRY(fence_session(stream, outcome, FenceReason::FrameMalformed,
-                              "hello payload is truncated"));
+                              "hello payload is truncated or carries trailing bytes"));
         fenced = true;
         return {};
     }
@@ -222,6 +302,13 @@ Status Coordinator::handle_hello(TcpStream& stream, Frame& frame, SessionOutcome
         fenced = true;
         return {};
     }
+    if (!BootId{boot}.valid()) {
+        EFG_TRY(fence_session(stream, outcome, FenceReason::FrameMalformed,
+                              "hello carries no boot identity"));
+        fenced = true;
+        return {};
+    }
+
     outcome.epoch = EpochId{epoch};
     outcome.boot = BootId{boot};
     outcome.label = label;
@@ -239,8 +326,7 @@ Status Coordinator::handle_hello(TcpStream& stream, Frame& frame, SessionOutcome
         return {};
     }
 
-    const auto seen = std::find(seen_nonces_.begin(), seen_nonces_.end(), nonce);
-    if (seen != seen_nonces_.end()) {
+    if (seen_nonces_.contains(nonce)) {
         EFG_TRY(fence_session(stream, outcome, FenceReason::WorkerDuplicate,
                               "session nonce was already consumed"));
         fenced = true;
@@ -248,22 +334,33 @@ Status Coordinator::handle_hello(TcpStream& stream, Frame& frame, SessionOutcome
     }
 
     WorkerId assigned{requested_worker};
+    // An incarnation that was replaced is fenced for good, also when it asks for a new identifier.
+    const auto superseded = superseded_boots_.lower_bound({BootId{boot}, assigned});
+    if (superseded != superseded_boots_.end() && superseded->first == BootId{boot} &&
+        (!assigned.valid() || superseded->second == assigned)) {
+        EFG_TRY(fence_session(stream, outcome, FenceReason::BootMismatch,
+                              "a newer boot of this worker has superseded this incarnation"));
+        fenced = true;
+        return {};
+    }
     if (!assigned.valid()) {
-        if (next_worker_id_.value() >= static_cast<u64>(config_.limits.max_workers)) {
+        if (workers_.size() >= config_.limits.max_workers) {
             EFG_TRY(fence_session(stream, outcome, FenceReason::PopulationCeiling,
                                   "worker population ceiling reached"));
             fenced = true;
             return {};
         }
-        next_worker_id_ = WorkerId{next_worker_id_.value() + 1};
+        // A worker may have asked for any identifier, so the next free one is searched for.
+        do {
+            next_worker_id_ = WorkerId{
+                next_worker_id_.value() % static_cast<u64>(config_.limits.max_workers) + 1};
+        } while (find_worker(next_worker_id_) != nullptr);
         assigned = next_worker_id_;
     } else if (assigned.value() > static_cast<u64>(config_.limits.max_workers)) {
         EFG_TRY(fence_session(stream, outcome, FenceReason::PopulationCeiling,
                               "requested worker identifier exceeds the ceiling"));
         fenced = true;
         return {};
-    } else if (assigned.value() > next_worker_id_.value()) {
-        next_worker_id_ = assigned;
     }
 
     record = find_worker(assigned);
@@ -280,8 +377,7 @@ Status Coordinator::handle_hello(TcpStream& stream, Frame& frame, SessionOutcome
         if (record->boot != BootId{boot}) {
             // A new incarnation of the same worker supersedes the old one. The
             // superseded incarnation keeps no authority.
-            record->outcome = "superseded_by_new_boot";
-            record->fences += 1;
+            EFG_TRY(supersede(*record, outcome));
         }
         record->boot = BootId{boot};
         record->epoch = EpochId{epoch};
@@ -290,10 +386,9 @@ Status Coordinator::handle_hello(TcpStream& stream, Frame& frame, SessionOutcome
     }
     record->sessions += 1;
 
-    if (seen_nonces_.size() >= kMaxNonceHistory) {
-        seen_nonces_.erase(seen_nonces_.begin());
-    }
-    seen_nonces_.push_back(nonce);
+    // Forgetting a nonce would let its session be replayed. A set of numbers stays far smaller than
+    // the session list, which grows by one entry with it.
+    seen_nonces_.insert(nonce);
 
     outcome.worker = assigned;
     outcome.label = label;
@@ -324,6 +419,13 @@ Status Coordinator::apply_evidence_batch(std::span<const std::byte> payload,
     EFG_TRY(decode_evidence_batch(reader, config_.limits.max_batch, samples));
     for (const FlowSample& sample : samples) {
         ++outcome.samples;
+        // The frame proved who is speaking. Evidence in the name of another incarnation has no
+        // authority behind it and never reaches the governor or the store.
+        const PublisherRef& publisher = sample.provenance.publisher;
+        if (publisher.boot != outcome.boot || publisher.epoch != outcome.epoch) {
+            ++outcome.rejected;
+            continue;
+        }
         Tick decision_tick = sample.span.end;
         if (sample.validity.issued_at > decision_tick) {
             decision_tick = sample.validity.issued_at;
@@ -334,7 +436,11 @@ Status Coordinator::apply_evidence_batch(std::span<const std::byte> payload,
         StatusOr<FlowDecision> decision = store_ != nullptr
                                               ? store_->record_evidence(sample)
                                               : governor_->submit_evidence(sample);
+        if (!decision.ok() && store_ != nullptr && is_store_failure(decision.status().code())) {
+            return decision.status();
+        }
         if (decision.ok()) {
+            publishers_[outcome.worker].insert(publisher.publisher);
             ++outcome.accepted;
             if (decision.value().evidence_duplicate) {
                 ++outcome.duplicates;
@@ -354,7 +460,8 @@ Status Coordinator::apply_completion(std::span<const std::byte> payload, Tick no
     u64 flow = 0;
     u64 generation = 0;
     u64 at = 0;
-    if (!reader.read_u64(flow) || !reader.read_u64(generation) || !reader.read_u64(at)) {
+    if (!reader.read_u64(flow) || !reader.read_u64(generation) || !reader.read_u64(at) ||
+        !reader.at_end()) {
         return make_status(StatusCode::Truncated, "completion frame is truncated");
     }
     if (!FlowId{flow}.valid() || !Generation{generation}.valid()) {
@@ -363,7 +470,10 @@ Status Coordinator::apply_completion(std::span<const std::byte> payload, Tick no
     if (at < now) {
         at = now;
     }
-    const Status status = governor_->complete_flow(FlowId{flow}, Generation{generation}, at);
+    const Status status =
+        store_ != nullptr
+            ? store_->record_completion(FlowId{flow}, Generation{generation}, at)
+            : governor_->complete_flow(FlowId{flow}, Generation{generation}, at);
     if (!status.ok() && status.code() != StatusCode::NotFound) {
         return status;
     }
@@ -376,11 +486,19 @@ Status Coordinator::apply_completion(std::span<const std::byte> payload, Tick no
 Status Coordinator::handle_stream(TcpStream& stream, SessionOutcome& outcome) {
     FrameCodec codec(FrameCodec::Limits{config_.limits.max_payload});
     bool clean_bye = false;
-    while (!stop_requested_) {
+    while (true) {
+        if (stop_requested_) {
+            EFG_TRY(fence_session(stream, outcome, FenceReason::ShuttingDown,
+                                  "the coordinator was stopped"));
+            break;
+        }
         Frame frame;
         const Status received = read_frame(stream, codec, frame);
         if (!received.ok()) {
-            if (received.code() == StatusCode::Closed) {
+            if (received.code() == StatusCode::ShuttingDown) {
+                continue;
+            }
+            if (connection_lost(received.code())) {
                 outcome.detail = "peer closed the connection";
                 break;
             }
@@ -389,7 +507,9 @@ Status Coordinator::handle_stream(TcpStream& stream, SessionOutcome& outcome) {
         }
         ++outcome.frames;
         if (frame.header.epoch != boot_.epoch) {
-            EFG_TRY(fence_session(stream, outcome, FenceReason::EpochStale,
+            EFG_TRY(fence_session(stream, outcome,
+                                  frame.header.epoch < boot_.epoch ? FenceReason::EpochStale
+                                                                   : FenceReason::EpochAhead,
                                   "frame epoch disagrees with the coordinator epoch"));
             break;
         }
@@ -403,7 +523,7 @@ Status Coordinator::handle_stream(TcpStream& stream, SessionOutcome& outcome) {
                                   "frame boot disagrees with the registered incarnation"));
             break;
         }
-        if (frame.header.type == FrameType::Bye) {
+        if (frame.header.type == FrameType::Bye || frame.header.type == FrameType::Shutdown) {
             clean_bye = true;
             break;
         }
@@ -417,9 +537,9 @@ Status Coordinator::handle_stream(TcpStream& stream, SessionOutcome& outcome) {
             case FrameType::Heartbeat: {
                 ByteReader reader(frame.payload);
                 u64 tick = 0;
-                if (!reader.read_u64(tick)) {
+                if (!reader.read_u64(tick) || !reader.at_end()) {
                     EFG_TRY(fence_session(stream, outcome, FenceReason::FrameMalformed,
-                                          "heartbeat payload is truncated"));
+                                          "heartbeat payload is malformed"));
                     return {};
                 }
                 if (tick > last_tick_) {
@@ -430,24 +550,9 @@ Status Coordinator::handle_stream(TcpStream& stream, SessionOutcome& outcome) {
             case FrameType::EvidenceBatch: {
                 const Status applied = apply_evidence_batch(frame.payload, outcome, last_tick_);
                 if (!applied.ok()) {
-                    ByteWriter writer(256);
-                    append_fence(writer, applied.code() == StatusCode::Oversized
-                                             ? FenceReason::FrameOversized
-                                             : FenceReason::FrameMalformed,
-                                 applied.message());
-                    Frame reply;
-                    reply.header.type = FrameType::Fence;
-                    reply.header.epoch = boot_.epoch;
-                    reply.header.boot = boot_.boot;
-                    reply.header.worker = outcome.worker;
-                    reply.header.sequence = ++session_sequence_;
-                    reply.payload = writer.take();
-                    (void)write_frame(stream, codec, reply);
-                    outcome.fenced = true;
-                    outcome.fence = applied.code() == StatusCode::Oversized
-                                        ? FenceReason::FrameOversized
-                                        : FenceReason::FrameMalformed;
-                    outcome.detail = std::string{applied.message()};
+                    EFG_TRY(fence_session(
+                        stream, outcome, fence_reason(applied.code(), FenceReason::FrameMalformed),
+                        std::string{applied.message()}));
                     return {};
                 }
                 ByteWriter writer(256);
@@ -471,15 +576,15 @@ Status Coordinator::handle_stream(TcpStream& stream, SessionOutcome& outcome) {
             case FrameType::FlowCompletion: {
                 const Status applied = apply_completion(frame.payload, last_tick_);
                 if (!applied.ok()) {
-                    EFG_TRY(fence_session(stream, outcome, FenceReason::GenerationRegression,
-                                          std::string{applied.message()}));
+                    EFG_TRY(fence_session(
+                        stream, outcome,
+                        fence_reason(applied.code(), FenceReason::GenerationRegression),
+                        std::string{applied.message()}));
                     return {};
                 }
                 break;
             }
             case FrameType::Shutdown:
-                clean_bye = true;
-                break;
             case FrameType::Invalid:
             case FrameType::Hello:
             case FrameType::Welcome:
@@ -509,6 +614,7 @@ Status Coordinator::serve_one() {
         return accepted.status();
     }
     TcpStream stream = std::move(accepted.value());
+    stream.wake_with(wake_);
     SessionOutcome outcome;
     outcome.detail = "session opened";
 
@@ -516,9 +622,19 @@ Status Coordinator::serve_one() {
     Frame hello;
     Status received = read_frame(stream, codec, hello);
     if (!received.ok()) {
-        outcome.fenced = true;
-        outcome.fence = FenceReason::FrameMalformed;
-        outcome.detail = std::string{"hello was not readable: "} + std::string{received.message()};
+        const std::string detail =
+            std::string{"hello was not readable: "} + std::string{received.message()};
+        if (connection_lost(received.code())) {
+            outcome.fenced = true;
+            outcome.fence = FenceReason::FrameMalformed;
+            outcome.detail = detail;
+        } else {
+            EFG_TRY(fence_session(stream, outcome,
+                                  received.code() == StatusCode::ShuttingDown
+                                      ? FenceReason::ShuttingDown
+                                      : FenceReason::FrameMalformed,
+                                  detail));
+        }
         sessions_.push_back(std::move(outcome));
         return {};
     }
@@ -534,9 +650,12 @@ Status Coordinator::serve_one() {
     bool fenced = false;
     const Status handled = handle_hello(stream, hello, outcome, record, fenced);
     if (!handled.ok() || fenced) {
+        if (!handled.ok()) {
+            outcome.detail = std::string{handled.message()};
+        }
         if (record != nullptr) {
             record->last_seen = last_tick_;
-            record->outcome = std::string{"fenced: "} + std::string{to_string(outcome.fence)};
+            record->outcome = "closed";
         }
         sessions_.push_back(std::move(outcome));
         return {};
@@ -561,8 +680,25 @@ Status Coordinator::serve_one() {
 }
 
 Status Coordinator::run() {
+    if (serving_.exchange(true)) {
+        // A stop() that is closing the listener at this moment is no second server.
+        return stop_requested_ ? Status{}
+                               : make_status(StatusCode::Busy, "coordinator is already serving");
+    }
+    const Status status = serve_sessions();
+    serving_ = false;
+    if (stop_requested_) {
+        (void)stop();
+    }
+    return status;
+}
+
+Status Coordinator::serve_sessions() {
+    if (stop_requested_) {
+        return {};
+    }
     if (!listening_) {
-        EFG_TRY(listen());
+        EFG_TRY(open_listener());
     }
     while (!stop_requested_) {
         if (config_.expected_sessions != 0 && sessions_.size() >= config_.expected_sessions) {
@@ -570,10 +706,7 @@ Status Coordinator::run() {
         }
         const Status served = serve_one();
         if (!served.ok()) {
-            if (stop_requested_ || !listening_) {
-                break;
-            }
-            if (served.code() == StatusCode::Closed) {
+            if (stop_requested_) {
                 break;
             }
             return served;
@@ -632,6 +765,8 @@ std::string Coordinator::render_report() const {
         append_u64(out, session.duplicates);
         out.append(", \"rejected\": ");
         append_u64(out, session.rejected);
+        out.append(", \"intents_fenced\": ");
+        append_u64(out, session.intents_fenced);
         out.append(", \"label\": ");
         append_json_string(out, session.label);
         out.append(", \"detail\": ");
@@ -665,14 +800,44 @@ std::string Coordinator::render_report() const {
 }
 Status Coordinator::write_report(const std::filesystem::path& path) const {
     const std::string json = render_report();
-    std::FILE* file = std::fopen(path.string().c_str(), "wb");
-    if (file == nullptr) {
-        return make_status(StatusCode::IoError, "coordinator report could not be created");
+    // The report appears under its name only when it is complete, so whoever waits for the file
+    // never reads half of it.
+    std::error_code error;
+    const std::filesystem::file_status existing = std::filesystem::status(path, error);
+    // A device or a pipe is written in place, only a file can be replaced.
+    const bool in_place =
+        std::filesystem::exists(existing) && !std::filesystem::is_regular_file(existing);
+    std::filesystem::path unfinished = path;
+    if (!in_place) {
+        unfinished += ".tmp";
     }
-    const std::size_t written = std::fwrite(json.data(), 1, json.size(), file);
-    std::fclose(file);
-    if (written != json.size()) {
-        return make_status(StatusCode::IoError, "coordinator report write failed");
+    {
+        std::ofstream file(unfinished, std::ios::binary | std::ios::trunc);
+        if (!file.is_open()) {
+            return make_status(StatusCode::IoError, "coordinator report could not be created");
+        }
+        file.write(json.data(), static_cast<std::streamsize>(json.size()));
+        file.close();
+        if (file.fail()) {
+            if (!in_place) {
+                std::filesystem::remove(unfinished, error);
+            }
+            return make_status(StatusCode::IoError, "coordinator report write failed");
+        }
+    }
+    if (in_place) {
+        return {};
+    }
+    // On Windows a reader or a scanner can hold the old file for a moment.
+    std::filesystem::rename(unfinished, path, error);
+    for (int attempt = 0; error && attempt < 50; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::filesystem::rename(unfinished, path, error);
+    }
+    if (error) {
+        std::error_code ignored;
+        std::filesystem::remove(unfinished, ignored);
+        return make_status(StatusCode::IoError, "coordinator report could not be replaced");
     }
     return {};
 }
@@ -692,6 +857,12 @@ StatusOr<std::unique_ptr<Worker>> Worker::connect(const WorkerConfig& config) {
     if (!config.boot.valid()) {
         return make_status(StatusCode::InvalidArgument, "worker requires a boot identity");
     }
+    if (config.limits.max_payload == 0 || config.limits.max_payload > limits::kMaxFramePayload) {
+        return make_status(StatusCode::OutOfRange, "frame ceiling is outside the supported range");
+    }
+    if (config.limits.max_batch == 0 || config.limits.max_batch > limits::kMaxEvidenceBatch) {
+        return make_status(StatusCode::OutOfRange, "batch ceiling is outside the supported range");
+    }
     std::unique_ptr<Worker> worker{new Worker(config)};
     StatusOr<TcpStream> stream = connect_loopback(config.port);
     if (!stream.ok()) {
@@ -701,9 +872,33 @@ StatusOr<std::unique_ptr<Worker>> Worker::connect(const WorkerConfig& config) {
     return worker;
 }
 
+/// Read the next frame. A fence is recorded and ends the session: the coordinator discards
+/// everything until this side has closed the connection.
+Status Worker::receive(Frame& out, std::string_view fenced_message) {
+    EFG_TRY(read_frame(stream_, codec_, out));
+    if (out.header.type != FrameType::Fence) {
+        return {};
+    }
+    FenceReason reason = FenceReason::None;
+    std::string detail;
+    (void)read_fence(out.payload, reason, detail);
+    last_fence_ = reason;
+    fence_detail_ = detail;
+    registered_ = false;
+    (void)stream_.close();
+    return make_status(StatusCode::AuthorityMismatch, fenced_message);
+}
+
 Status Worker::send(FrameType type, std::span<const std::byte> payload) {
     if (!stream_.valid()) {
         return make_status(StatusCode::Closed, "worker stream is closed");
+    }
+    // Heartbeats and completions have no answer, so a fence for one of them is found here: every
+    // other frame of the coordinator has been read by the call that asked for it.
+    if (registered_ && stream_.input_waiting()) {
+        Frame notice;
+        EFG_TRY(receive(notice, "coordinator fenced the session"));
+        return make_status(StatusCode::Conflict, "coordinator sent an unexpected frame");
     }
     Frame frame;
     frame.header.type = type;
@@ -730,16 +925,7 @@ Status Worker::register_session() {
     EFG_TRY(send(FrameType::Hello, writer.buffer()));
 
     Frame reply;
-    EFG_TRY(read_frame(stream_, codec_, reply));
-    if (reply.header.type == FrameType::Fence) {
-        FenceReason reason = FenceReason::None;
-        std::string detail;
-        (void)read_fence(reply.payload, reason, detail);
-        last_fence_ = reason;
-        fence_detail_ = detail;
-        return make_status(StatusCode::AuthorityMismatch,
-                           "coordinator fenced the registration");
-    }
+    EFG_TRY(receive(reply, "coordinator fenced the registration"));
     if (reply.header.type != FrameType::Welcome) {
         return make_status(StatusCode::Conflict, "coordinator did not accept the registration");
     }
@@ -813,15 +999,7 @@ Status Worker::flush_internal() {
     buffer_.clear();
 
     Frame ack;
-    EFG_TRY(read_frame(stream_, codec_, ack));
-    if (ack.header.type == FrameType::Fence) {
-        FenceReason reason = FenceReason::None;
-        std::string detail;
-        (void)read_fence(ack.payload, reason, detail);
-        last_fence_ = reason;
-        fence_detail_ = detail;
-        return make_status(StatusCode::AuthorityMismatch, "coordinator fenced the evidence batch");
-    }
+    EFG_TRY(receive(ack, "coordinator fenced the evidence batch"));
     if (ack.header.type != FrameType::EvidenceAck) {
         return make_status(StatusCode::Conflict, "coordinator did not acknowledge the batch");
     }
@@ -851,9 +1029,17 @@ Status Worker::bye(const std::string& reason) {
     writer.write_u16(0);
     writer.write_string(reason);
     EFG_TRY(send(FrameType::Bye, writer.buffer()));
-    registered_ = false;
     (void)stream_.shutdown_send();
-    return {};
+    // The coordinator answers a bye by closing. A fence for an earlier frame that had no answer of
+    // its own arrives before that, and then the session was not a clean one.
+    Frame last;
+    const Status ended = receive(last, "coordinator fenced the session before the bye");
+    registered_ = false;
+    if (ended.code() == StatusCode::Closed) {
+        return {};
+    }
+    return ended.ok() ? make_status(StatusCode::Conflict, "coordinator sent a frame after the bye")
+                      : ended;
 }
 
 }  // namespace efg

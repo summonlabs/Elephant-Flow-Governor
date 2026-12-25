@@ -10,7 +10,10 @@
 #define EFG_APPS_CLI_HPP
 
 #include <cstdint>
+#include <initializer_list>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "efg/benchmark.hpp"
@@ -33,11 +36,20 @@ public:
     [[nodiscard]] std::size_t get_size(std::string_view name, std::size_t fallback) const;
     [[nodiscard]] bool get_bool(std::string_view name, bool fallback) const;
 
+    /// Refuse a command line that the tool would otherwise read as something
+    /// else: a word without an option, an option that is neither a scenario
+    /// option nor one of own_options, an option without its value, and a value
+    /// that is not the number the option needs. The offending word is named on
+    /// standard error. A repeated option is legal, the last occurrence wins.
+    [[nodiscard]] Status check(std::initializer_list<std::string_view> own_options) const;
+
     /// Render the option list, for --help.
     [[nodiscard]] static std::string usage();
 
 private:
     std::vector<std::pair<std::string, std::string>> values_;
+    std::vector<std::string> words_{};       // words that belong to no option
+    std::vector<std::string> incomplete_{};  // options given without a value
 };
 
 /// Everything needed to reproduce one synthetic scenario across processes.
@@ -73,7 +85,11 @@ struct SampleStream {
 [[nodiscard]] StatusOr<SampleStream> build_stream(const ScenarioSpec& spec, const BootIdentity& boot,
                                                   PublisherId publisher, u64 shard, u64 shards);
 
-/// Write a text file, replacing any existing content.
+/// Flush standard output. Fails when anything printed so far was not written.
+[[nodiscard]] Status finish_output();
+
+/// Write a text file, replacing any existing content. The file appears complete
+/// or not at all: a reader that waits for it never sees a part of the text.
 [[nodiscard]] Status write_text_file(const std::string& path, const std::string& text);
 
 /// Read a whole text file with a bounded ceiling.

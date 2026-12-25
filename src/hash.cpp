@@ -62,7 +62,14 @@ bool ByteWriter::reserve(std::size_t additional) {
         overflowed_ = true;
         return false;
     }
-    buffer_.reserve(buffer_.size() + additional);
+    const std::size_t needed = buffer_.size() + additional;
+    if (needed > buffer_.capacity()) {
+        // Doubled, never fitted exactly: an exact fit copies the whole buffer for
+        // every field, which makes a large snapshot impossible to finish.
+        const std::size_t doubled =
+            buffer_.capacity() > ceiling_ / 2 ? ceiling_ : buffer_.capacity() * 2;
+        buffer_.reserve(needed > doubled ? needed : doubled);
+    }
     return true;
 }
 

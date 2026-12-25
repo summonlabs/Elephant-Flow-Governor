@@ -121,7 +121,21 @@ u64 GovernanceIntent::compute_digest() const {
 }
 
 Status IntentLedger::ensure_capacity() {
-    if (intents_.size() >= limits_.max_intents || attempts_.size() >= limits_.max_attempts) {
+    const auto full = [this] {
+        return intents_.size() >= limits_.max_intents || attempts_.size() >= limits_.max_attempts;
+    };
+    // The oldest intent that has ended makes room for a new one, otherwise the
+    // ledger would refuse every intent for ever once it had been filled. A live
+    // intent is never given up.
+    for (auto it = intents_.begin(); full() && it != intents_.end();) {
+        if (is_live(it->second.state)) {
+            ++it;
+            continue;
+        }
+        attempts_.erase(it->second.attempt);
+        it = intents_.erase(it);
+    }
+    if (full()) {
         ++counters_.rejected_budget;
         return make_status(StatusCode::CapacityExceeded, "intent ledger budget is exhausted");
     }
@@ -163,6 +177,15 @@ StatusOr<GovernanceIntent> IntentLedger::record(const GovernanceIntent& intent) 
         }
         GovernanceIntent candidate = intent;
         candidate.id = stored->second.id;
+        const IntentState reached = stored->second.state;
+        if (is_live(intent.state) && intent.suppressed == SuppressReason::None &&
+            reached != IntentState::Suppressed && reached != IntentState::Authorized &&
+            reached != IntentState::Clamped) {
+            // The stored intent has moved on since it was recorded. That is not
+            // content of the attempt, so a repeat of it is still a repeat.
+            candidate.state = reached;
+            candidate.suppressed = stored->second.suppressed;
+        }
         candidate.digest = candidate.compute_digest();
         if (candidate.compute_digest() == stored->second.digest) {
             ++counters_.duplicates;
@@ -204,8 +227,31 @@ Status IntentLedger::transition(IntentId id, IntentState state, SuppressReason r
         return make_status(StatusCode::NotFound, "intent identifier is not present in the ledger");
     }
     GovernanceIntent& intent = it->second;
-    if (intent.state == state && intent.suppressed == reason) {
+    if (intent.state == state) {
         return {};
+    }
+    if (!is_live(intent.state)) {
+        return make_status(StatusCode::Conflict, "an intent that has ended cannot change its state");
+    }
+    switch (state) {
+        case IntentState::Active:
+            if (!intent.live_at(now)) {
+                return make_status(StatusCode::Expired,
+                                   "an intent cannot be consumed outside its validity window");
+            }
+            break;
+        case IntentState::Revoked:
+        case IntentState::Fenced:
+        case IntentState::Expired:
+        case IntentState::Completed:
+            break;
+        case IntentState::Suppressed:
+        case IntentState::Authorized:
+        case IntentState::Clamped:
+            return make_status(StatusCode::Conflict,
+                               "this intent state is only assigned when an intent is recorded");
+        default:
+            return make_status(StatusCode::InvalidArgument, "intent state is not recognized");
     }
     switch (state) {
         case IntentState::Revoked: ++counters_.revocations; break;
@@ -216,10 +262,6 @@ Status IntentLedger::transition(IntentId id, IntentState state, SuppressReason r
     }
     intent.state = state;
     intent.suppressed = reason;
-    if (state != IntentState::Authorized && state != IntentState::Clamped &&
-        state != IntentState::Active && now > intent.window.end) {
-        intent.window.end = now;
-    }
     intent.digest = intent.compute_digest();
     return {};
 }
@@ -394,16 +436,41 @@ const GovernanceIntent* IntentLedger::find_attempt(AttemptId attempt) const {
 }
 
 std::vector<GovernanceIntent> IntentLedger::for_flow(FlowId flow, Generation generation) const {
-    std::vector<GovernanceIntent> out;
+    std::vector<const GovernanceIntent*> matches;
+    std::size_t live = 0;
     for (const auto& entry : intents_) {
         if (entry.second.flow == flow && entry.second.flow_generation == generation) {
-            if (out.size() >= limits::kMaxIntentListPerFlow) {
-                break;
-            }
-            out.push_back(entry.second);
+            matches.push_back(&entry.second);
+            live += is_live(entry.second.state) ? 1u : 0u;
         }
     }
+    // Beyond the ceiling the oldest ended intents are left out first. What an
+    // actuator may still act on is never hidden behind them.
+    const std::size_t ended = matches.size() - live;
+    std::size_t skip_live =
+        live > limits::kMaxIntentListPerFlow ? live - limits::kMaxIntentListPerFlow : 0;
+    const std::size_t room = limits::kMaxIntentListPerFlow - (live - skip_live);
+    std::size_t skip_ended = ended > room ? ended - room : 0;
+    std::vector<GovernanceIntent> out;
+    for (const GovernanceIntent* match : matches) {
+        std::size_t& skip = is_live(match->state) ? skip_live : skip_ended;
+        if (skip != 0) {
+            --skip;
+            continue;
+        }
+        out.push_back(*match);
+    }
     return out;
+}
+
+std::size_t IntentLedger::count_for_flow(FlowId flow, Generation generation) const {
+    std::size_t count = 0;
+    for (const auto& entry : intents_) {
+        if (entry.second.flow == flow && entry.second.flow_generation == generation) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 std::vector<GovernanceIntent> IntentLedger::live_intents() const {

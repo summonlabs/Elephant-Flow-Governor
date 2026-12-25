@@ -204,6 +204,7 @@ All four take the same scenario options (`--mice`, `--elephants`, `--seed`,
 | `efg.property` | Seeded randomized replay determinism and mutation detection |
 | `efg.benchmark` | Synthetic population behaviour and determinism |
 | `efg.cluster` | Real worker processes over real sockets: clean sessions, abrupt death, termination, epoch and nonce fencing |
+| `efg.contract_storage`, `efg.contract_network`, `efg.contract_governor`, `efg.contract_rules` | One case for each documented promise that was once broken |
 
 No test applies a timeout. A wait is always on a definite event — a process
 handle, a published file, a queue predicate — and a hang is a defect to diagnose

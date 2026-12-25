@@ -4,31 +4,72 @@
 
 #include "cli.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <iterator>
+#include <limits>
+#include <system_error>
+#include <thread>
 
 #include "efg/text.hpp"
 
 namespace efg::cli {
+namespace {
+
+// The options every tool shares, read by population_from_args and
+// scenario_from_args.
+constexpr std::string_view kScenarioOptions[] = {
+    "mice", "elephants", "seed", "ticks", "window", "resources", "capacity", "reserved", "paths",
+    "path-resources", "complexity", "protected-bp", "abandon-bp", "mouse-rate-lo", "mouse-rate-hi",
+    "elephant-rate-lo", "elephant-rate-hi", "policy-id", "policy-generation", "policy-validity"};
+
+// Options whose value is text. The value of every other option is a number.
+constexpr std::string_view kTextOptions[] = {"store",      "report",        "port-file",
+                                             "ready-file", "progress-file", "done-file",
+                                             "label",      "json"};
+
+// Numbers read with get_size, which carries the population bound.
+constexpr std::string_view kSizeOptions[] = {
+    "mice", "elephants", "resources", "paths", "path-resources", "complexity", "workers",
+    "max-batch", "max-flows", "samples-per-flow", "history", "explain"};
+
+template <typename List>
+[[nodiscard]] bool contains(const List& list, std::string_view name) {
+    return std::find(std::begin(list), std::end(list), name) != std::end(list);
+}
+
+[[nodiscard]] Status refuse(const std::string& word, const char* message) {
+    std::fprintf(stderr, "%s: %s\n", word.c_str(), message);
+    return make_status(StatusCode::InvalidArgument, message);
+}
+
+}  // namespace
 
 Args::Args(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string token{argv[i]};
         if (token.rfind("--", 0) != 0) {
+            words_.push_back(std::move(token));
             continue;
         }
         std::string name = token.substr(2);
         std::string value{"1"};
         const std::size_t equals = name.find('=');
+        bool complete = false;
         if (equals != std::string::npos) {
             value = name.substr(equals + 1);
             name = name.substr(0, equals);
-        } else if (i + 1 < argc) {
-            std::string next{argv[i + 1]};
-            if (next.rfind("--", 0) != 0) {
-                value = next;
-                ++i;
-            }
+            complete = !value.empty();
+        } else if (i + 1 < argc && std::string_view{argv[i + 1]}.substr(0, 2) != "--") {
+            value = argv[i + 1];
+            complete = !value.empty();
+            ++i;
+        }
+        if (!complete) {
+            incomplete_.push_back(name);
         }
         values_.emplace_back(std::move(name), std::move(value));
     }
@@ -88,12 +129,54 @@ bool Args::get_bool(std::string_view name, bool fallback) const {
     return fallback;
 }
 
+Status Args::check(std::initializer_list<std::string_view> own_options) const {
+    if (!words_.empty()) {
+        return refuse(words_.front(), "word belongs to no option");
+    }
+    for (const auto& entry : values_) {
+        const std::string shown = "--" + entry.first;
+        if (entry.first == "help") {
+            continue;
+        }
+        if (!contains(kScenarioOptions, entry.first) && !contains(own_options, entry.first)) {
+            return refuse(shown, "option is not known");
+        }
+        if (contains(incomplete_, entry.first)) {
+            return refuse(shown, "option needs a value");
+        }
+        if (contains(kTextOptions, entry.first)) {
+            continue;
+        }
+        u64 value = 0;
+        if (!parse_u64(entry.second, value)) {
+            return refuse(shown, "value is not a whole number in the supported range");
+        }
+        if (contains(kSizeOptions, entry.first) &&
+            value > limits::kMaxBenchmarkPopulation) {
+            return refuse(shown, "value exceeds the population ceiling");
+        }
+    }
+    return {};
+}
+
 std::string Args::usage() {
     return std::string{
         "options: --mice N --elephants N --seed N --ticks N --window N --resources N\n"
         "         --capacity N --reserved N --paths N --path-resources N --complexity N\n"
         "         --protected-bp N --abandon-bp N\n"};
 }
+
+namespace {
+
+// Out of range stays out of range: a plain conversion would wrap into a ratio
+// that nobody asked for.
+BasisPoints ratio_from_args(const Args& args, std::string_view name) {
+    constexpr u64 kCeiling = std::numeric_limits<BasisPoints>::max();
+    const u64 value = args.get_u64(name, 0);
+    return static_cast<BasisPoints>(value > kCeiling ? kCeiling : value);
+}
+
+}  // namespace
 
 PopulationSpec population_from_args(const Args& args) {
     PopulationSpec spec;
@@ -112,8 +195,8 @@ PopulationSpec population_from_args(const Args& args) {
     spec.paths = args.get_size("paths", 8);
     spec.path_resources = args.get_size("path-resources", 2);
     spec.policy_complexity = args.get_size("complexity", 1);
-    spec.protected_bp = static_cast<BasisPoints>(args.get_u64("protected-bp", 0));
-    spec.abandon_bp = static_cast<BasisPoints>(args.get_u64("abandon-bp", 0));
+    spec.protected_bp = ratio_from_args(args, "protected-bp");
+    spec.abandon_bp = ratio_from_args(args, "abandon-bp");
     return spec;
 }
 
@@ -124,6 +207,10 @@ Status ScenarioSpec::validate() const {
     }
     if (policy_validity_ticks == 0) {
         return make_status(StatusCode::InvalidArgument, "scenario policy validity must be positive");
+    }
+    if (policy_validity_ticks > std::numeric_limits<u64>::max() / 2u) {
+        return make_status(StatusCode::OutOfRange,
+                           "scenario policy validity is outside the supported range");
     }
     return {};
 }
@@ -281,17 +368,49 @@ StatusOr<SampleStream> build_stream(const ScenarioSpec& spec, const BootIdentity
     return stream;
 }
 
+Status finish_output() {
+    if (std::fflush(stdout) != 0 || std::ferror(stdout) != 0) {
+        return make_status(StatusCode::IoError, "standard output could not be written");
+    }
+    return {};
+}
+
 Status write_text_file(const std::string& path, const std::string& text) {
-    std::FILE* file = std::fopen(path.c_str(), "wb");
+    std::error_code error;
+    const std::filesystem::file_status existing = std::filesystem::status(path, error);
+    // A device or a pipe is written in place, only a file can be replaced.
+    const bool in_place =
+        std::filesystem::exists(existing) && !std::filesystem::is_regular_file(existing);
+    const std::string target = in_place ? path : path + ".tmp";
+    std::FILE* file = std::fopen(target.c_str(), "wb");
     if (file == nullptr) {
         return make_status(StatusCode::IoError, "file could not be created");
     }
     const std::size_t written = std::fwrite(text.data(), 1, text.size(), file);
-    std::fclose(file);
-    if (written != text.size()) {
+    // The text may still be buffered: only the close says whether it arrived.
+    const bool complete = std::fclose(file) == 0 && written == text.size();
+    if (!complete) {
+        if (!in_place) {
+            std::filesystem::remove(target, error);
+        }
         return make_status(StatusCode::IoError, "file write failed");
     }
-    return {};
+    if (in_place) {
+        return {};
+    }
+    // A supervisor that polls the file may hold it open for a moment, which
+    // keeps it from being replaced on Windows. Wait about 2 s for it.
+    for (int attempt = 0;; ++attempt) {
+        std::filesystem::rename(target, path, error);
+        if (!error) {
+            return {};
+        }
+        if (attempt >= 100) {
+            std::filesystem::remove(target, error);
+            return make_status(StatusCode::IoError, "file could not be replaced");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
 }
 
 StatusOr<std::string> read_text_file(const std::string& path, std::size_t ceiling) {

@@ -31,8 +31,10 @@ function(efg_apply_warnings target)
             -Wnon-virtual-dtor
             -Woverloaded-virtual
             -Wunused
-            -Wuseless-cast
             -Wzero-as-null-pointer-constant
         )
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(${target} PRIVATE -Wuseless-cast)  # unknown to Clang
+        endif()
     endif()
 endfunction()

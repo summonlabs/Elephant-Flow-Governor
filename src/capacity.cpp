@@ -66,10 +66,21 @@ Status CapacityTable::submit(const ResourceCapacity& snapshot) {
     EFG_TRY(snapshot.validate());
     const auto it = entries_.find(snapshot.resource);
     if (it == entries_.end()) {
+        const auto swept = swept_.find(snapshot.resource);
+        if (swept != swept_.end() &&
+            (snapshot.generation < swept->second.first ||
+             (snapshot.generation == swept->second.first &&
+              snapshot.validity.issued_at < swept->second.second))) {
+            return make_status(StatusCode::Stale,
+                               "capacity snapshot is older than one that has already expired");
+        }
         if (entries_.size() >= limits_.max_resources) {
             return make_status(StatusCode::CapacityExceeded, "capacity table is full");
         }
         entries_.emplace(snapshot.resource, snapshot);
+        if (swept != swept_.end()) {
+            swept_.erase(swept);
+        }
         return {};
     }
     const ResourceCapacity& existing = it->second;
@@ -90,6 +101,10 @@ Status CapacityTable::submit(const ResourceCapacity& snapshot) {
             return make_status(StatusCode::ContradictoryEvidence,
                                "same capacity snapshot identity with different content");
         }
+        if (snapshot.capacity != existing.capacity || snapshot.reserved != existing.reserved) {
+            return make_status(StatusCode::Conflict,
+                               "same capacity snapshot identity re-issued with another capacity");
+        }
     }
     it->second = snapshot;
     return {};
@@ -103,6 +118,11 @@ const ResourceCapacity* CapacityTable::find(ResourceId resource) const {
 Status CapacityTable::expire(Tick now) {
     for (auto it = entries_.begin(); it != entries_.end();) {
         if (it->second.validity.expired_at(now) || !it->second.validity.well_formed()) {
+            // The generation is remembered, so a delayed duplicate cannot roll
+            // capacity backwards once the newer snapshot is gone.
+            if (swept_.size() < limits_.max_resources || swept_.count(it->first) != 0) {
+                swept_[it->first] = {it->second.generation, it->second.validity.issued_at};
+            }
             it = entries_.erase(it);
         } else {
             ++it;

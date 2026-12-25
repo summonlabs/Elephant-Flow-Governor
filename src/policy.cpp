@@ -5,6 +5,7 @@
 #include "efg/policy.hpp"
 
 #include <algorithm>
+#include <utility>
 #include <vector>
 
 namespace efg {
@@ -76,10 +77,17 @@ Tri Threshold::evaluate(const FlowMeasurements& measurements) const {
             if (!measurements.evidence_present) { return Tri::Unknown; }
             return tri_from_bool(measurements.peak_window_rate >= value);
         case ThresholdKind::ShareOfCapacity:
-            if (!measurements.capacity_known) { return Tri::Unknown; }
+            // A share is the sustained rate over a capacity, so it needs both.
+            if (!measurements.capacity_known || !measurements.evidence_present ||
+                !measurements.evidence_contiguous) {
+                return Tri::Unknown;
+            }
             return tri_from_bool(measurements.share_of_capacity >= value);
         case ThresholdKind::ShareOfAvailable:
-            if (!measurements.capacity_known) { return Tri::Unknown; }
+            if (!measurements.capacity_known || !measurements.evidence_present ||
+                !measurements.evidence_contiguous) {
+                return Tri::Unknown;
+            }
             return tri_from_bool(measurements.share_of_available >= value);
         case ThresholdKind::CompetingFlows:
             if (!measurements.path_known) { return Tri::Unknown; }
@@ -88,7 +96,9 @@ Tri Threshold::evaluate(const FlowMeasurements& measurements) const {
             if (!measurements.path_known) { return Tri::Unknown; }
             return tri_from_bool(static_cast<u64>(measurements.competing_elephants) >= value);
         case ThresholdKind::ExcessOverGuarantee:
-            if (!measurements.capacity_known) { return Tri::Unknown; }
+            if (!measurements.capacity_known || !measurements.evidence_present) {
+                return Tri::Unknown;
+            }
             return tri_from_bool(measurements.excess_over_guarantee >= value);
         case ThresholdKind::ServiceClassIs:
             if (measurements.service_class == ServiceClass::Unknown) { return Tri::Unknown; }
@@ -104,6 +114,7 @@ Tri Threshold::evaluate(const FlowMeasurements& measurements) const {
             if (measurements.protection == ProtectionState::Unknown) { return Tri::Unknown; }
             return tri_from_bool(measurements.protection == ProtectionState::NonPreemptible);
         case ThresholdKind::HasReservation:
+            if (!measurements.evidence_present) { return Tri::Unknown; }
             return tri_from_bool(measurements.has_reservation);
         case ThresholdKind::Count:
             return Tri::Unknown;
@@ -113,16 +124,36 @@ Tri Threshold::evaluate(const FlowMeasurements& measurements) const {
 
 bool Threshold::observed(const FlowMeasurements& measurements, u64& out) const {
     switch (kind) {
-        case ThresholdKind::CumulativeBytes: out = measurements.cumulative_bytes; return true;
-        case ThresholdKind::DurationTicks: out = measurements.duration_ticks; return true;
-        case ThresholdKind::SustainedRate: out = measurements.sustained_rate; return true;
-        case ThresholdKind::PeakRate: out = measurements.peak_window_rate; return true;
-        case ThresholdKind::ShareOfCapacity: out = measurements.share_of_capacity; return true;
-        case ThresholdKind::ShareOfAvailable: out = measurements.share_of_available; return true;
-        case ThresholdKind::CompetingFlows: out = measurements.competing_flows; return true;
-        case ThresholdKind::CompetingElephants: out = measurements.competing_elephants; return true;
-        case ThresholdKind::ExcessOverGuarantee: out = measurements.excess_over_guarantee; return true;
-        case ThresholdKind::ServiceClassIs: out = static_cast<u64>(measurements.service_class); return true;
+        case ThresholdKind::CumulativeBytes:
+            out = measurements.cumulative_bytes;
+            return measurements.evidence_present;
+        case ThresholdKind::DurationTicks:
+            out = measurements.duration_ticks;
+            return measurements.evidence_present;
+        case ThresholdKind::SustainedRate:
+            out = measurements.sustained_rate;
+            return measurements.evidence_present;
+        case ThresholdKind::PeakRate:
+            out = measurements.peak_window_rate;
+            return measurements.evidence_present;
+        case ThresholdKind::ShareOfCapacity:
+            out = measurements.share_of_capacity;
+            return measurements.capacity_known && measurements.evidence_present;
+        case ThresholdKind::ShareOfAvailable:
+            out = measurements.share_of_available;
+            return measurements.capacity_known && measurements.evidence_present;
+        case ThresholdKind::CompetingFlows:
+            out = measurements.competing_flows;
+            return measurements.path_known;
+        case ThresholdKind::CompetingElephants:
+            out = measurements.competing_elephants;
+            return measurements.path_known;
+        case ThresholdKind::ExcessOverGuarantee:
+            out = measurements.excess_over_guarantee;
+            return measurements.capacity_known && measurements.evidence_present;
+        case ThresholdKind::ServiceClassIs:
+            out = static_cast<u64>(measurements.service_class);
+            return measurements.service_class != ServiceClass::Unknown;
         case ThresholdKind::PriorityAtLeast:
             out = measurements.priority.known() ? measurements.priority.level() : 0;
             return measurements.priority.known();
@@ -132,7 +163,9 @@ bool Threshold::observed(const FlowMeasurements& measurements, u64& out) const {
         case ThresholdKind::IsNonPreemptible:
             out = static_cast<u64>(measurements.protection);
             return measurements.protection != ProtectionState::Unknown;
-        case ThresholdKind::HasReservation: out = measurements.has_reservation ? 1u : 0u; return true;
+        case ThresholdKind::HasReservation:
+            out = measurements.has_reservation ? 1u : 0u;
+            return measurements.evidence_present;
         case ThresholdKind::Always:
         case ThresholdKind::Never:
         case ThresholdKind::Count:
@@ -151,7 +184,10 @@ void ThresholdTrace::record(u32 node_index, const Threshold& threshold, Tri resu
     entry.node_index = node_index;
     entry.kind = threshold.kind;
     entry.result = result;
-    entry.threshold_value = threshold.value;
+    // The class test compares against its operand, not against the numeric value.
+    entry.threshold_value = threshold.kind == ThresholdKind::ServiceClassIs
+                                ? static_cast<u64>(threshold.class_operand)
+                                : threshold.value;
     entry.observed_defined = threshold.observed(measurements, entry.observed_value);
     entries.push_back(entry);
 }
@@ -162,6 +198,9 @@ struct EvalState {
     const RuleSet& rules;
     const FlowMeasurements& measurements;
     ThresholdTrace* trace;
+    /// Result of every node already evaluated, plus one. A node that several
+    /// parents share is evaluated once, in the order validation walks the rule.
+    std::vector<u8> evaluated;
     bool failed{false};
 };
 
@@ -173,31 +212,42 @@ Tri evaluate_node(EvalState& state, u32 index, u32 depth) {
         state.failed = true;
         return Tri::Unknown;
     }
+    if (state.evaluated[index] != 0) {
+        return static_cast<Tri>(state.evaluated[index] - 1u);
+    }
     const RuleNode& node = state.rules.nodes[index];
+    if (node.kind != RuleKind::Threshold && node.children.empty()) {
+        state.failed = true;  // an empty group decides nothing
+        return Tri::Unknown;
+    }
+    const auto finish = [&state, index](Tri result) {
+        state.evaluated[index] = static_cast<u8>(static_cast<u32>(result) + 1u);
+        return result;
+    };
     switch (node.kind) {
         case RuleKind::Threshold: {
             const Tri result = node.threshold.evaluate(state.measurements);
             if (state.trace != nullptr) {
                 state.trace->record(index, node.threshold, result, state.measurements);
             }
-            return result;
+            return finish(result);
         }
         case RuleKind::All: {
             Tri accumulated = Tri::True;
             for (const u32 child : node.children) {
                 accumulated = tri_and(accumulated, evaluate_node(state, child, depth + 1));
             }
-            return accumulated;
+            return finish(accumulated);
         }
         case RuleKind::Any: {
             Tri accumulated = Tri::False;
             for (const u32 child : node.children) {
                 accumulated = tri_or(accumulated, evaluate_node(state, child, depth + 1));
             }
-            return accumulated;
+            return finish(accumulated);
         }
         case RuleKind::Not: {
-            return tri_not(evaluate_node(state, node.children[0], depth + 1));
+            return finish(tri_not(evaluate_node(state, node.children[0], depth + 1)));
         }
     }
     state.failed = true;
@@ -226,6 +276,10 @@ Status validate_node(const RuleSet& rules, u32 index, std::vector<u8>& colour, u
             }
             if (node.threshold.kind >= ThresholdKind::Count) {
                 return make_status(StatusCode::InvalidArgument, "threshold kind is not recognized");
+            }
+            if (node.threshold.class_operand > ServiceClass::Control) {
+                return make_status(StatusCode::InvalidArgument,
+                                   "service class operand is not recognized");
             }
             break;
         case RuleKind::Not:
@@ -269,7 +323,7 @@ Tri RuleSet::evaluate(const FlowMeasurements& measurements, ThresholdTrace* trac
     if (nodes.empty() || root >= nodes.size()) {
         return Tri::Unknown;
     }
-    EvalState state{*this, measurements, trace, false};
+    EvalState state{*this, measurements, trace, std::vector<u8>(nodes.size(), 0), false};
     const Tri result = evaluate_node(state, root, 0);
     if (state.failed) {
         return Tri::Unknown;
@@ -372,7 +426,7 @@ Status PolicyDocument::validate() const {
     return {};
 }
 
-Status PolicyDocument::finalize() {
+u64 PolicyDocument::compute_digest() const {
     Hasher hasher;
     hasher.write_u64(id.value());
     hasher.write_u64(generation.value());
@@ -398,10 +452,12 @@ Status PolicyDocument::finalize() {
     hasher.write_u64(provenance.publisher.boot.value());
     hasher.write_u64(provenance.publisher.epoch.value());
     hasher.write_u32(provenance.schema_version);
-    digest = hasher.finish();
-    if (digest == 0) {
-        digest = 1;  // never publish an absent digest
-    }
+    const u64 computed = hasher.finish();
+    return computed == 0 ? 1 : computed;  // never publish an absent digest
+}
+
+Status PolicyDocument::finalize() {
+    digest = compute_digest();
     return {};
 }
 
@@ -416,6 +472,113 @@ Tri PolicyDocument::evaluate_exit(const FlowMeasurements& measurements, Threshol
     return scaled.value().evaluate(measurements, trace);
 }
 
+namespace {
+
+/// What one node of the enter rule contributes to the exit rule.
+struct ExitPart {
+    enum class Content : u8 {
+        Nothing,        // only history thresholds, which can never become false
+        Predicate,      // class, priority or protection tests only
+        Instantaneous,  // at least one scaled threshold
+    };
+    Content content{Content::Nothing};
+    u32 index{0};
+};
+
+struct ExitBuilder {
+    const RuleSet& rules;
+    BasisPoints scale_bp;
+    RuleSet out;
+    /// Finished parts, two per node: as it stands and below a negation.
+    std::vector<ExitPart> parts;
+    std::vector<u8> finished;
+};
+
+/// The threshold value that is easier to meet: lower where the flow has to reach
+/// it, higher where a negation demands that the flow stays below it. The result
+/// can always be missed, otherwise the exit rule would be unreachable.
+u64 loosened_value(const Threshold& threshold, BasisPoints scale_bp, bool negated) {
+    const u64 scale = static_cast<u64>(scale_bp);
+    const u64 whole = static_cast<u64>(kBasisPointsScale);
+    u64 scaled = 0;
+    if (!negated) {
+        if (!mul_div(threshold.value, scale, whole, scaled)) {
+            return threshold.value;
+        }
+        return scaled == 0 && threshold.value != 0 ? 1 : scaled;
+    }
+    if (!mul_div(threshold.value, whole, scale, scaled)) {
+        return threshold.value;
+    }
+    const bool share = threshold.kind == ThresholdKind::ShareOfCapacity ||
+                       threshold.kind == ThresholdKind::ShareOfAvailable;
+    return share && scaled > whole ? max_of(threshold.value, whole) : scaled;
+}
+
+ExitPart derive_exit(ExitBuilder& builder, u32 index, bool negated) {
+    using Content = ExitPart::Content;
+    const std::size_t slot = static_cast<std::size_t>(index) * 2u + (negated ? 1u : 0u);
+    if (builder.finished[slot] != 0) {
+        return builder.parts[slot];
+    }
+    const RuleNode& node = builder.rules.nodes[index];
+    ExitPart part;
+    RuleNode derived;
+    derived.kind = node.kind;
+    if (node.kind == RuleKind::Threshold) {
+        derived.threshold = node.threshold;
+        switch (node.threshold.kind) {
+            case ThresholdKind::SustainedRate:
+            case ThresholdKind::PeakRate:
+            case ThresholdKind::ShareOfCapacity:
+            case ThresholdKind::ShareOfAvailable:
+            case ThresholdKind::ExcessOverGuarantee:
+            case ThresholdKind::CompetingFlows:
+            case ThresholdKind::CompetingElephants:
+                derived.threshold.value = loosened_value(node.threshold, builder.scale_bp, negated);
+                part.content = Content::Instantaneous;
+                break;
+            case ThresholdKind::ServiceClassIs:
+            case ThresholdKind::PriorityAtLeast:
+            case ThresholdKind::IsProtected:
+            case ThresholdKind::IsNonPreemptible:
+            case ThresholdKind::HasReservation:
+                part.content = Content::Predicate;
+                break;
+            default:
+                break;
+        }
+    } else {
+        const bool below = node.kind == RuleKind::Not ? !negated : negated;
+        std::vector<ExitPart> kept;
+        for (const u32 child : node.children) {
+            const ExitPart contribution = derive_exit(builder, child, below);
+            if (contribution.content != Content::Nothing) {
+                kept.push_back(contribution);
+                part.content = std::max(part.content, contribution.content);
+            }
+        }
+        // Where every condition has to hold, a predicate beside a scaled threshold
+        // is dropped: the rule only becomes weaker. Where one condition is enough
+        // it stays: without it a flow that entered through it would leave at once.
+        const bool every_condition = (node.kind == RuleKind::All) != negated;
+        for (const ExitPart& contribution : kept) {
+            if (!every_condition || contribution.content == part.content) {
+                derived.children.push_back(contribution.index);
+            }
+        }
+    }
+    if (part.content != Content::Nothing) {
+        builder.out.nodes.push_back(std::move(derived));
+        part.index = static_cast<u32>(builder.out.nodes.size() - 1);
+    }
+    builder.parts[slot] = part;
+    builder.finished[slot] = 1;
+    return part;
+}
+
+}  // namespace
+
 StatusOr<RuleSet> effective_exit_rule(const PolicyDocument& policy) {
     if (!policy.exit_rule.empty()) {
         return policy.exit_rule;
@@ -428,63 +591,24 @@ StatusOr<RuleSet> scale_rule_set(const RuleSet& rules, BasisPoints scale_bp) {
         return make_status(StatusCode::OutOfRange, "rule scale must be inside (0, 10000] basis points");
     }
 
+    EFG_TRY(rules.validate());
     // The exit condition is built from the *instantaneous* thresholds of the
-    // enter rule, scaled down. Monotone history thresholds cannot participate:
-    // cumulative volume and elapsed duration never decrease, so leaving them in
-    // a conjunction would make the exit rule unreachable and the flow would never
-    // stop being an elephant. Class, priority and protection predicates are also
-    // excluded, because an exit condition must not invent a weaker class test.
-    RuleSet out;
-    for (const RuleNode& node : rules.nodes) {
-        if (node.kind != RuleKind::Threshold) {
-            continue;
-        }
-        switch (node.threshold.kind) {
-            case ThresholdKind::SustainedRate:
-            case ThresholdKind::PeakRate:
-            case ThresholdKind::ShareOfCapacity:
-            case ThresholdKind::ShareOfAvailable:
-            case ThresholdKind::ExcessOverGuarantee:
-            case ThresholdKind::CompetingFlows:
-            case ThresholdKind::CompetingElephants: {
-                u64 scaled = 0;
-                if (!mul_div(node.threshold.value, static_cast<u64>(scale_bp),
-                             static_cast<u64>(kBasisPointsScale), scaled)) {
-                    return make_status(StatusCode::Overflow, "scaled threshold overflowed");
-                }
-                Threshold threshold = node.threshold;
-                threshold.value = scaled;
-                out.nodes.push_back(RuleNode{RuleKind::Threshold, threshold, {}});
-                break;
-            }
-            default:
-                break;
-        }
-    }
-
-    if (out.nodes.empty()) {
+    // enter rule, scaled down, in the shape of the enter rule, so that a flow
+    // which still satisfies them never counts as having left. Monotone history
+    // thresholds cannot participate: cumulative volume and elapsed duration never
+    // decrease, so leaving them in would make the exit rule unreachable and the
+    // flow would never stop being an elephant.
+    ExitBuilder builder{rules, scale_bp, RuleSet{}, std::vector<ExitPart>(rules.nodes.size() * 2u),
+                        std::vector<u8>(rules.nodes.size() * 2u, 0)};
+    const ExitPart root = derive_exit(builder, rules.root, false);
+    if (root.content == ExitPart::Content::Nothing) {
         // Nothing instantaneous to test: the flow leaves the elephant state as
         // soon as the enter rule stops holding.
-        out.nodes.push_back(RuleNode{
-            RuleKind::Threshold, Threshold{ThresholdKind::Always, 0, ServiceClass::Unknown}, {}});
-        out.root = 0;
-    } else {
-        u32 chain = 0;
-        // The leaf count is captured first: the chain nodes are appended to the
-        // same array, so iterating against a live size would never terminate.
-        const std::size_t leaves = out.nodes.size();
-        for (std::size_t i = 1; i < leaves; ++i) {
-            RuleNode node;
-            node.kind = RuleKind::All;
-            node.children.push_back(chain);
-            node.children.push_back(static_cast<u32>(i));
-            out.nodes.push_back(node);
-            chain = static_cast<u32>(out.nodes.size() - 1);
-        }
-        out.root = chain;
+        return rules;
     }
-    EFG_TRY(out.validate());
-    return out;
+    builder.out.root = root.index;
+    EFG_TRY(builder.out.validate());
+    return std::move(builder.out);
 }
 
 std::string_view describe_threshold(const Threshold& threshold) {

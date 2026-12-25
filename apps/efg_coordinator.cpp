@@ -21,6 +21,15 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // The offending word has been named on standard error by the check itself.
+    const Status usage = args.check({"boot", "epoch", "workers", "max-batch", "max-flows",
+                                     "samples-per-flow", "classification-validity",
+                                     "intent-duration", "store", "port-file", "final-tick",
+                                     "report", "done-file"});
+    if (!usage.ok()) {
+        return 2;
+    }
+
     const ScenarioSpec spec = scenario_from_args(args);
     const Status spec_status = spec.validate();
     if (!spec_status.ok()) {
@@ -71,7 +80,7 @@ int main(int argc, char** argv) {
         return 3;
     }
     std::printf("coordinator_epoch=%llu port=%u\n",
-                static_cast<unsigned long long>(boot.epoch.value()),
+                convert_to<unsigned long long>(boot.epoch.value()),
                 static_cast<unsigned>(coordinator.value()->port()));
     std::fflush(stdout);
 
@@ -98,7 +107,7 @@ int main(int argc, char** argv) {
     // revalidation rather than a silent continuation.
     if (args.has("final-tick")) {
         const Tick final_tick = args.get_u64("final-tick", start + spec.population.ticks + 1);
-        StatusOr<DecisionBatch> batch = coordinator.value()->governor().tick(final_tick);
+        StatusOr<DecisionBatch> batch = coordinator.value()->sweep(final_tick);
         if (!batch.ok()) {
             std::fprintf(stderr, "final sweep failed: %s\n", batch.status().to_string().c_str());
             return 4;
@@ -117,12 +126,18 @@ int main(int argc, char** argv) {
         }
     }
     std::fputs(coordinator.value()->render_report().c_str(), stdout);
+    if (!finish_output().ok()) {
+        std::fprintf(stderr, "report could not be printed\n");
+        return 5;
+    }
 
     const std::string done_path = args.get("done-file");
     if (!done_path.empty()) {
         std::string text{"done\n"};
         const Status written = write_text_file(done_path, text);
         if (!written.ok()) {
+            std::fprintf(stderr, "done file could not be written: %s\n",
+                         written.to_string().c_str());
             return 5;
         }
     }

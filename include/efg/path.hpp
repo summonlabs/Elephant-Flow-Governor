@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <map>
+#include <utility>
 #include <vector>
 
 #include "efg/checked.hpp"
@@ -54,11 +55,16 @@ public:
     [[nodiscard]] const PathDescriptor* find(PathId path) const;
     [[nodiscard]] std::vector<PathId> paths() const;
 
-    void clear() noexcept { entries_.clear(); }
+    void clear() noexcept {
+        entries_.clear();
+        swept_.clear();
+    }
 
 private:
     Limits limits_{};
     std::map<PathId, PathDescriptor> entries_;
+    /// Generation and issue tick of the last descriptor that expired, per path.
+    std::map<PathId, std::pair<Generation, Tick>> swept_;
 };
 
 }  // namespace efg

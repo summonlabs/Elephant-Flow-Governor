@@ -139,6 +139,7 @@ StatusOr<FlowMeasurements> compose_measurements(const FlowLedger& ledger,
     } else {
         out.share_of_available = out.sustained_rate > 0 ? kBasisPointsScale : 0;
     }
+    out.excess_over_guarantee = volume_over_guarantee(out);
     return out;
 }
 
@@ -178,10 +179,24 @@ Governor::Governor(GovernorConfig config) : config_(config) {
 
 Governor::~Governor() = default;
 
+void Governor::set_incarnation(BootIdentity boot) noexcept {
+    incarnation_.boot = boot;
+    (void)fence_moved_intents();
+}
+
 // --- Authoritative inputs ---------------------------------------------------
 
 Status Governor::submit_policy(PolicyDocument policy) {
-    EFG_TRY(policy.validate());
+    const Status structural = policy.validate();
+    if (!structural.ok()) {
+        ++counters_.policy_rejected;
+        return structural;
+    }
+    if (policy.digest != policy.compute_digest()) {
+        ++counters_.policy_rejected;
+        return make_status(StatusCode::IntegrityFailure,
+                           "policy digest does not match the policy content");
+    }
     if (policy_.has_value()) {
         const PolicyDocument& existing = policy_.value();
         if (policy.generation < existing.generation) {
@@ -229,61 +244,160 @@ Status Governor::submit_policy(PolicyDocument policy) {
 }
 
 Status Governor::submit_capacity(ResourceCapacity snapshot) {
+    const ResourceCapacity* known = capacities_.find(snapshot.resource);
+    const bool changed = known == nullptr || known->digest() != snapshot.digest();
     const Status status = capacities_.submit(snapshot);
     if (!status.ok()) {
         ++counters_.capacity_rejected;
         return status;
     }
     ++counters_.capacity_accepted;
+    if (changed) {
+        EFG_TRY(fence_moved_intents());
+    }
     return {};
 }
 
 Status Governor::submit_path(PathDescriptor descriptor) {
+    const PathDescriptor* known = paths_.find(descriptor.path);
+    const bool changed = known == nullptr || known->digest() != descriptor.digest();
     const Status status = paths_.submit(descriptor);
     if (!status.ok()) {
         ++counters_.path_rejected;
         return status;
     }
     ++counters_.path_accepted;
+    if (changed) {
+        EFG_TRY(fence_moved_intents());
+    }
     return {};
 }
 
+Status Governor::fence_moved_intents() {
+    // An intent is fenced as soon as a generation, epoch or boot it names moves,
+    // not only when its flow is looked at again. The classification itself is
+    // suspended by the next sample, query or sweep, whichever comes first.
+    for (const GovernanceIntent& intent : intents_.live_intents()) {
+        const auto it = flows_.find(FlowKey{intent.flow, intent.flow_generation});
+        if (it == flows_.end()) {
+            continue;
+        }
+        const StatusOr<AuthorityVector> current = build_authority(it->second, last_tick_);
+        const PathDescriptor* path = paths_.find(intent.authority.path);
+        const bool path_moved =
+            path != nullptr && path->generation != intent.authority.path_generation;
+        if (current.ok() && !path_moved &&
+            intent.authority.compare(current.value()) == BindingVerdict::Match) {
+            continue;
+        }
+        EFG_TRY(intents_.transition(intent.id, IntentState::Fenced, SuppressReason::AuthorityStale,
+                                    intent.window.begin));
+        ++counters_.intents_fenced;
+    }
+    return {};
+}
+
+Status Governor::fence_suspended_intents(u64& fenced) {
+    for (const GovernanceIntent& intent : intents_.live_intents()) {
+        const auto it = flows_.find(FlowKey{intent.flow, intent.flow_generation});
+        if (it == flows_.end() || !it->second.has_classification ||
+            it->second.classification.state != ElephantState::Suspended) {
+            continue;
+        }
+        EFG_TRY(intents_.transition(intent.id, IntentState::Fenced, SuppressReason::AuthorityStale,
+                                    intent.window.begin));
+        ++counters_.intents_fenced;
+        ++fenced;
+    }
+    return {};
+}
+
+Status Governor::fence_publisher(PublisherId publisher, BootId publisher_boot, Tick now,
+                                 u64& fenced) {
+    fenced = 0;
+    if (!publisher_boot.valid()) {
+        return make_status(StatusCode::InvalidArgument, "publisher boot identity is absent");
+    }
+    for (auto& entry : flows_) {
+        FlowRecord& record = entry.second;
+        const FlowSample* latest = record.ledger.latest();
+        if (latest == nullptr || latest->provenance.publisher.boot != publisher_boot ||
+            (publisher.valid() && latest->provenance.publisher.publisher != publisher)) {
+            continue;
+        }
+        // Confirmations the replaced incarnation earned do not count either.
+        record.enter_streak = 0;
+        record.exit_streak = 0;
+        if (!record.has_classification || record.classification.state != ElephantState::Elephant) {
+            continue;
+        }
+        EFG_TRY(suspend_record(record, now,
+                               record.classification.reasons | ReasonCode::EvidenceStale |
+                                   ReasonCode::RevalidationRequired));
+        ++counters_.authority_revocations;
+        ++counters_.revalidations;
+        update_index(entry.first, record);
+    }
+    return fence_suspended_intents(fenced);
+}
+
+bool Governor::superseded(const FlowRecord& record) const {
+    const auto newest = highest_generation_.find(record.ledger.flow());
+    return newest != highest_generation_.end() && record.ledger.generation() < newest->second;
+}
+
+void Governor::evict(std::map<FlowKey, FlowRecord>::iterator victim) {
+    const FlowKey key = victim->first;
+    // Without a classification the index only removes the flow.
+    victim->second.has_classification = false;
+    update_index(key, victim->second);
+    flows_.erase(victim);
+    ++counters_.flow_evictions;
+}
+
 bool Governor::evict_one_completed_flow() {
+    // A generation that was replaced by a newer one is over as well: nothing it
+    // reports is accepted any more, so it must not hold its place for ever.
+    const auto ended_at = [](const FlowRecord& record) {
+        return record.ledger.completed() ? record.completed_tick : record.evaluated_tick;
+    };
     auto victim = flows_.end();
     for (auto it = flows_.begin(); it != flows_.end(); ++it) {
-        if (!it->second.ledger.completed()) {
+        if (!it->second.ledger.completed() && !superseded(it->second)) {
             continue;
         }
         if (victim == flows_.end()) {
             victim = it;
             continue;
         }
-        const FlowRecord& candidate = it->second;
-        const FlowRecord& current = victim->second;
-        if (candidate.completed_tick < current.completed_tick ||
-            (candidate.completed_tick == current.completed_tick && it->first < victim->first)) {
+        const Tick candidate = ended_at(it->second);
+        const Tick current = ended_at(victim->second);
+        if (candidate < current || (candidate == current && it->first < victim->first)) {
             victim = it;
         }
     }
     if (victim == flows_.end()) {
         return false;
     }
-    const FlowKey key = victim->first;
-    update_index(key, victim->second);
-    flows_.erase(victim);
-    ++counters_.flow_evictions;
+    evict(victim);
     return true;
 }
 
 Status Governor::ensure_flow_capacity(FlowId flow) {
-    (void)flow;
     if (flows_.size() < config_.max_flows) {
         return {};
     }
     if (evict_one_completed_flow()) {
         return {};
     }
+    // A flow that rolls over takes the place of its own older generation.
+    const auto older = flows_.lower_bound(FlowKey{flow, Generation{}});
+    if (older != flows_.end() && older->first.first == flow) {
+        evict(older);
+        return {};
+    }
     ++counters_.capacity_refusals;
+    ++counters_.evidence_rejected;
     return make_status(StatusCode::CapacityExceeded,
                        "flow population ceiling reached and no completed flow can be retired");
 }
@@ -315,9 +429,27 @@ StatusOr<FlowDecision> Governor::submit_evidence(const FlowSample& sample) {
         }
         return structural;
     }
+    // The ledger meets the volume ceilings only after a record was created or a
+    // measurement run was restarted, so they are checked here first.
+    if ((config_.max_bytes_per_window != 0 && sample.window_bytes > config_.max_bytes_per_window) ||
+        (config_.max_cumulative_bytes != 0 &&
+         sample.cumulative_bytes > config_.max_cumulative_bytes)) {
+        ++counters_.evidence_rejected;
+        return make_status(StatusCode::Oversized, "evidence volume exceeds the configured ceiling");
+    }
+    Tick decision_tick = max_of(sample.span.end, sample.validity.issued_at);
+    if (!make_validity(decision_tick, config_.classification_validity_ticks).ok()) {
+        ++counters_.evidence_rejected;
+        return make_status(StatusCode::Overflow, "evidence tick leaves no room for a decision");
+    }
 
     const FlowKey key{sample.flow, sample.flow_generation};
     auto existing = flows_.find(key);
+    if (existing != flows_.end() && superseded(existing->second)) {
+        ++counters_.evidence_rejected;
+        ++counters_.stale_refusals;
+        return make_status(StatusCode::Stale, "evidence arrives for a replaced flow generation");
+    }
     if (existing == flows_.end()) {
         const auto highest = highest_generation_.find(sample.flow);
         if (highest != highest_generation_.end()) {
@@ -340,6 +472,12 @@ StatusOr<FlowDecision> Governor::submit_evidence(const FlowSample& sample) {
             u64 fenced = 0;
             EFG_TRY(intents_.fence_other_generations(sample.flow, sample.flow_generation, 0, fenced));
             counters_.intents_fenced += fenced;
+            // The rollover voids what the older generations were classified as.
+            for (auto older = flows_.lower_bound(FlowKey{sample.flow, Generation{}});
+                 older != existing; ++older) {
+                (void)evaluate(older->second, older->second.evaluated_tick);
+                update_index(older->first, older->second);
+            }
         } else {
             EFG_TRY(ensure_flow_capacity(sample.flow));
             bool created = false;
@@ -379,10 +517,9 @@ StatusOr<FlowDecision> Governor::submit_evidence(const FlowSample& sample) {
         ++counters_.evidence_after_completion;
     }
 
-    Tick decision_tick = sample.span.end;
-    if (sample.validity.issued_at > decision_tick) {
-        decision_tick = sample.validity.issued_at;
-    }
+    // A window that arrives after a later sweep or query is judged at that later
+    // tick: the ledger holds it already, so refusing it here would lose it.
+    decision_tick = max_of(decision_tick, record.evaluated_tick);
     StatusOr<FlowDecision> decision = evaluate(record, decision_tick);
     if (decision.ok()) {
         decision.value().evidence_duplicate = outcome == AppendOutcome::DuplicateIgnored;
@@ -396,15 +533,19 @@ Status Governor::complete_flow(FlowId flow, Generation generation, Tick at) {
         return make_status(StatusCode::NotFound, "flow generation is not present");
     }
     FlowRecord& record = it->second;
+    const bool repeated = record.ledger.completed();
     EFG_TRY(record.ledger.mark_completed(at));
     record.completed_tick = at;
-    ++counters_.flow_completions;
+    if (!repeated) {
+        ++counters_.flow_completions;
+    }
 
     u64 changed = 0;
     EFG_TRY(intents_.transition_flow_terminal(flow, generation, IntentState::Completed, at, changed));
     counters_.intents_revoked += changed;
 
-    StatusOr<FlowDecision> decision = evaluate(record, at);
+    // The completion may be reported after a later sweep already looked at the flow.
+    StatusOr<FlowDecision> decision = evaluate(record, max_of(at, record.evaluated_tick));
     if (!decision.ok()) {
         return decision.status();
     }
@@ -434,6 +575,9 @@ void Governor::update_index(const FlowKey& key, FlowRecord& record) {
                                 ? agg.elephant_share_sum - entry->second.share
                                 : 0;
                     }
+                    if (entry->second.governable && agg.governable > 0) {
+                        --agg.governable;
+                    }
                     if (agg.flows == 0) {
                         resource_aggregate_.erase(aggregate);
                     }
@@ -454,19 +598,53 @@ void Governor::update_index(const FlowKey& key, FlowRecord& record) {
     if (!m.capacity_known) {
         return;
     }
+    // A flow that ended, was replaced by a newer generation or whose evidence
+    // aged out does not compete for the resource any more.
+    if (record.ledger.completed() || superseded(record) ||
+        !is_fresh(record.ledger.latest_validity(), record.evaluated_tick)) {
+        return;
+    }
     const bool elephant = record.classification.state == ElephantState::Elephant;
+    const bool governable = record.classification.authorizes_governance();
     record.bound_resource = m.binding_resource;
     record.bound_share = m.share_of_capacity;
     record.bound_elephant = elephant;
     record.bound = true;
 
-    binding_index_[record.bound_resource][key] = BindingEntry{elephant, record.bound_share};
+    binding_index_[record.bound_resource][key] =
+        BindingEntry{elephant, governable, record.bound_share};
     ResourceAggregate& agg = resource_aggregate_[record.bound_resource];
     ++agg.flows;
     if (elephant) {
         ++agg.elephants;
         agg.elephant_share_sum += record.bound_share;
     }
+    if (governable) {
+        ++agg.governable;
+    }
+}
+
+Status Governor::suspend_record(FlowRecord& record, Tick now, ReasonCode reasons) {
+    const ClassificationTransition* last = record.history.latest();
+    ClassificationTransition transition;
+    transition.at = last != nullptr ? max_of(now, last->at) : now;
+    transition.from = record.classification.state;
+    transition.to = ElephantState::Suspended;
+    transition.authority = AuthorityLevel::None;
+    transition.reasons = reasons;
+    transition.classification = record.classification.id;
+    transition.classification_generation = record.classification.generation;
+    EFG_TRY(record.history.record(transition));
+    record.enter_streak = 0;
+    record.exit_streak = 0;
+    record.classification.state = ElephantState::Suspended;
+    record.classification.authority = AuthorityLevel::None;
+    record.classification.reasons = reasons;
+    record.classification.enter_streak = 0;
+    record.classification.exit_streak = 0;
+    record.classification.history_digest = record.history.digest();
+    record.classification.digest = record.classification.compute_digest();
+    return {};
 }
 
 Status Governor::invalidate_all_authority(Tick now, ReasonCode reason) {
@@ -479,18 +657,7 @@ Status Governor::invalidate_all_authority(Tick now, ReasonCode reason) {
             ReasonCode new_reasons = record.classification.reasons | reason |
                                      ReasonCode::RevalidationRequired;
             if (from == ElephantState::Elephant) {
-                ClassificationTransition transition;
-                transition.at = now;
-                transition.from = from;
-                transition.to = ElephantState::Suspended;
-                transition.authority = AuthorityLevel::None;
-                transition.reasons = new_reasons;
-                transition.classification = record.classification.id;
-                transition.classification_generation = record.classification.generation;
-                EFG_TRY(record.history.record(transition));
-                record.classification.state = ElephantState::Suspended;
-                record.classification.authority = AuthorityLevel::None;
-                record.classification.reasons = new_reasons;
+                EFG_TRY(suspend_record(record, now, new_reasons));
                 ++counters_.authority_revocations;
             } else {
                 record.classification.reasons = new_reasons;
@@ -509,6 +676,15 @@ Status Governor::invalidate_all_authority(Tick now, ReasonCode reason) {
 }
 
 // --- Evaluation -------------------------------------------------------------
+
+bool Governor::classification_expired(const FlowRecord& record, Tick now) {
+    // Evidence newer than the decision renews it. A sweep or a query does not.
+    const AuthorityVector& decided = record.classification.authority_vector;
+    const FlowSample* latest = record.ledger.latest();
+    return record.has_classification && record.classification.state == ElephantState::Elephant &&
+           (latest == nullptr || latest->window_sequence == decided.window_sequence) &&
+           now >= decided.validity.expires_at;
+}
 
 ReasonCode Governor::suspension_reasons(const FlowRecord& record, Tick now, bool& suspend) const {
     suspend = false;
@@ -535,16 +711,31 @@ ReasonCode Governor::suspension_reasons(const FlowRecord& record, Tick now, bool
             reasons |= ReasonCode::PathUnknown;
             reasons |= ReasonCode::EvidenceStale;
             suspend = true;
+        } else if (path->generation != latest->path_generation) {
+            // The evidence was measured on another generation of the path than the
+            // one whose resources are known.
+            reasons |= ReasonCode::PathGenerationChanged;
+            suspend = true;
         } else {
             // Capacity evidence is only authoritative inside its validity window.
-            // An expired snapshot cannot justify a share of resource.
-            const BindingResolution binding = resolve_binding(path, capacities_, true, now);
-            if (!binding.resolved) {
+            // An expired snapshot cannot justify a share of resource. The snapshot
+            // looked at is the one the measurements and the authority rest on.
+            const BindingResolution binding = resolve_binding(path, capacities_, false, now);
+            if (!binding.resolved || !is_fresh(binding.capacity->validity, now)) {
                 reasons |= ReasonCode::CapacityStale;
                 reasons |= ReasonCode::CapacityMissing;
                 suspend = true;
             }
         }
+    }
+
+    if (superseded(record)) {
+        reasons |= ReasonCode::FlowGenerationChanged;
+        suspend = true;
+    }
+    if (classification_expired(record, now)) {
+        reasons |= ReasonCode::EvidenceStale;
+        suspend = true;
     }
 
     if (!policy_.has_value()) {
@@ -710,27 +901,13 @@ StatusOr<FlowDecision> Governor::evaluate(FlowRecord& record, Tick now) {
     u32 competing_elephants = 0;
     BasisPoints contention = 0;
     {
-        const auto aggregate = resource_aggregate_.find(record.bound_resource);
-        u32 competing_flows = 0;
-        if (record.bound && aggregate != resource_aggregate_.end()) {
-            competing_flows = aggregate->second.flows;
-            competing_elephants = aggregate->second.elephants;
-            if (competing_flows > 0) {
-                --competing_flows;
-            }
-            if (record.bound_elephant && competing_elephants > 0) {
-                --competing_elephants;
-            }
-        }
-        StatusOr<FlowMeasurements> composed = compose_measurements(
-            record.ledger, path, capacities_, competing_flows, competing_elephants, true);
+        StatusOr<FlowMeasurements> composed =
+            compose_measurements(record.ledger, path, capacities_, 0, 0, true);
         if (composed.ok()) {
             measurements = composed.value();
         } else {
             measurements = record.ledger.measurements();
             measurements.path_known = path != nullptr;
-            measurements.competing_flows = competing_flows;
-            measurements.competing_elephants = competing_elephants;
             reasons |= ReasonCode::CapacityMissing;
             suspend = true;
         }
@@ -740,19 +917,38 @@ StatusOr<FlowDecision> Governor::evaluate(FlowRecord& record, Tick now) {
         if (measurements.capacity_known) {
             const auto cap_aggregate = resource_aggregate_.find(measurements.binding_resource);
             if (cap_aggregate != resource_aggregate_.end()) {
-                u64 sum = cap_aggregate->second.elephant_share_sum;
-                if (record.bound && record.bound_elephant &&
-                    measurements.binding_resource == record.bound_resource) {
-                    sum = sum >= record.bound_share ? sum - record.bound_share : 0;
+                // Competitors are those on the resource that binds the flow now, not
+                // on the one that bound it at its last decision.
+                const bool counted =
+                    record.bound && measurements.binding_resource == record.bound_resource;
+                u32 competing_flows = cap_aggregate->second.flows;
+                if (counted && competing_flows > 0) {
+                    --competing_flows;
                 }
+                u64 sum = cap_aggregate->second.elephant_share_sum;
+                competing_elephants = cap_aggregate->second.elephants;
+                if (counted && record.bound_elephant) {
+                    sum = sum >= record.bound_share ? sum - record.bound_share : 0;
+                    if (competing_elephants > 0) {
+                        --competing_elephants;
+                    }
+                }
+                measurements.competing_flows = competing_flows;
+                measurements.competing_elephants = competing_elephants;
                 contention = static_cast<BasisPoints>(sum > kBasisPointsScale ? kBasisPointsScale : sum);
             }
         }
     }
 
-    const bool new_evidence = latest != nullptr && latest->window != record.evaluated_window;
+    // Window identifiers may repeat, the sequence never does.
+    const bool new_evidence =
+        latest != nullptr &&
+        (latest->window != record.evaluated_window ||
+         (record.has_classification &&
+          latest->window_sequence != record.classification.authority_vector.window_sequence));
     const ElephantState previous_state =
         record.has_classification ? record.classification.state : ElephantState::Unknown;
+    const bool lapsed = classification_expired(record, now);
 
     if (record.ledger.completed()) {
         // A completed flow is definitively not an elephant any more. This is a
@@ -791,7 +987,17 @@ StatusOr<FlowDecision> Governor::evaluate(FlowRecord& record, Tick now) {
                 candidate.exit_streak = below_exit ? record.exit_streak + 1 : 0;
                 candidate.enter_streak = record.enter_streak;
             } else {
-                candidate.enter_streak = tri_is_true(enter) ? record.enter_streak + 1 : 0;
+                // Confirmations earned under another path, capacity, policy or
+                // publisher incarnation do not carry over to this binding.
+                u32 confirmed = record.enter_streak;
+                if (confirmed != 0 && record.has_classification) {
+                    const StatusOr<AuthorityVector> live = build_authority(record, now);
+                    if (!live.ok() || record.classification.authority_vector.compare(live.value()) !=
+                                          BindingVerdict::Match) {
+                        confirmed = 0;
+                    }
+                }
+                candidate.enter_streak = tri_is_true(enter) ? confirmed + 1 : 0;
                 candidate.exit_streak = 0;
             }
         }
@@ -801,6 +1007,8 @@ StatusOr<FlowDecision> Governor::evaluate(FlowRecord& record, Tick now) {
                 candidate.exit_streak >= policy_->hysteresis.exit_confirm_windows) {
                 candidate.state = ElephantState::NotElephant;
                 candidate.authority = AuthorityLevel::None;
+                // Entering again takes the full number of confirmations.
+                candidate.enter_streak = 0;
                 reasons |= ReasonCode::PolicyRuleNotSatisfied;
                 reasons |= ReasonCode::BelowRateThreshold;
             } else {
@@ -895,6 +1103,11 @@ StatusOr<FlowDecision> Governor::evaluate(FlowRecord& record, Tick now) {
         }
         candidate.trace = trace.entries;
         candidate.trace_truncated = trace.truncated;
+        if (candidate.trace.size() > config_.max_trace_entries) {
+            // The reason codes above still name every evaluated threshold.
+            candidate.trace.resize(config_.max_trace_entries);
+            candidate.trace_truncated = true;
+        }
     }
 
     if (candidate.state == ElephantState::Elephant) {
@@ -929,6 +1142,12 @@ StatusOr<FlowDecision> Governor::evaluate(FlowRecord& record, Tick now) {
         return authority.status();
     }
     candidate.authority_vector = authority.value();
+    if (!new_evidence && previous_state == ElephantState::Elephant &&
+        candidate.state == ElephantState::Elephant) {
+        // Looking again at the same evidence does not extend the authority.
+        candidate.authority_vector.validity = record.classification.authority_vector.validity;
+    }
+    candidate.validity = candidate.authority_vector.validity;
     if (record.has_classification && record.classification.generation.valid()) {
         if (record.classification.state == candidate.state &&
             record.classification.authority == candidate.authority) {
@@ -952,8 +1171,10 @@ StatusOr<FlowDecision> Governor::evaluate(FlowRecord& record, Tick now) {
     ++classification_sequence_;
     candidate.id = ClassificationId{classification_sequence_};
 
+    const ClassificationTransition* last = record.history.latest();
     ClassificationTransition transition;
-    transition.at = now;
+    // An invalidation may have been stamped later than this flow's own clock.
+    transition.at = last != nullptr ? max_of(now, last->at) : now;
     transition.from = previous_state;
     transition.to = candidate.state;
     transition.authority = candidate.authority;
@@ -994,8 +1215,13 @@ StatusOr<FlowDecision> Governor::evaluate(FlowRecord& record, Tick now) {
             break;
     }
     if (candidate.state == ElephantState::Suspended) {
-        ++counters_.authority_revocations;
-        ++counters_.revalidations;
+        if (previous_state != ElephantState::Suspended) {
+            ++counters_.authority_revocations;
+            ++counters_.revalidations;
+        }
+        if (lapsed) {
+            ++counters_.classifications_expired;
+        }
         u64 revoked = 0;
         EFG_TRY(intents_.revoke_flow(flow, generation, now, revoked));
         counters_.intents_revoked += revoked;
@@ -1058,7 +1284,18 @@ Status Governor::produce_intents(FlowRecord& record, std::vector<GovernanceInten
     const FlowMeasurements& m = cls.measurements;
     const Tick window_end =
         saturating_add(now, min_of(config_.intent_duration_ticks, ceiling.duration_ticks));
-    const std::vector<GovernanceIntent> live = intents_.for_flow(flow, generation);
+    // The listing of the ledger is bounded, so a flow with a long record would not
+    // see its current intents there and repeat them with every window.
+    std::vector<GovernanceIntent> live;
+    std::erase_if(record.standing_intents, [this, now, &live](IntentId id) {
+        const GovernanceIntent* stored = intents_.find(id);
+        if (stored == nullptr || now >= stored->window.end ||
+            (!is_live(stored->state) && stored->state != IntentState::Suppressed)) {
+            return true;
+        }
+        live.push_back(*stored);
+        return false;
+    });
 
     std::size_t live_count = 0;
     for (const GovernanceIntent& existing : live) {
@@ -1072,6 +1309,17 @@ Status Governor::produce_intents(FlowRecord& record, std::vector<GovernanceInten
             if (existing.kind == kind && is_live(existing.state) &&
                 existing.classification_generation == cls.generation &&
                 now >= existing.window.begin && now < existing.window.end) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // One suppressed intent per reason and window, not one per evidence window.
+    const auto already_suppressed = [&live, &cls](SuppressReason reason) {
+        for (const GovernanceIntent& existing : live) {
+            if (existing.state == IntentState::Suppressed && existing.suppressed == reason &&
+                existing.classification_generation == cls.generation) {
                 return true;
             }
         }
@@ -1127,6 +1375,7 @@ Status Governor::produce_intents(FlowRecord& record, std::vector<GovernanceInten
             }
             return stored.status();
         }
+        record.standing_intents.push_back(stored.value().id);
         ++counters_.intents_proposed;
         switch (stored.value().state) {
             case IntentState::Clamped:
@@ -1158,7 +1407,7 @@ Status Governor::produce_intents(FlowRecord& record, std::vector<GovernanceInten
         return {};
     }
     if (!m.capacity_known) {
-        if (!already_live(IntentKind::ObserveOnly)) {
+        if (!already_suppressed(SuppressReason::CapacityUnknown)) {
             IntentBounds requested;
             requested.duration_ticks = config_.intent_duration_ticks;
             EFG_TRY(emit(IntentKind::ObserveOnly, requested, IntentState::Suppressed,
@@ -1167,7 +1416,7 @@ Status Governor::produce_intents(FlowRecord& record, std::vector<GovernanceInten
         return {};
     }
     if (cls.impact.severity < auth.min_impact_severity) {
-        if (!already_live(IntentKind::ObserveOnly)) {
+        if (!already_suppressed(SuppressReason::ImpactBelowThreshold)) {
             IntentBounds requested;
             requested.duration_ticks = config_.intent_duration_ticks;
             EFG_TRY(emit(IntentKind::ObserveOnly, requested, IntentState::Suppressed,
@@ -1176,16 +1425,18 @@ Status Governor::produce_intents(FlowRecord& record, std::vector<GovernanceInten
         return {};
     }
     if (live_count >= limits::kMaxIntentListPerFlow) {
-        IntentBounds requested;
-        requested.duration_ticks = config_.intent_duration_ticks;
-        EFG_TRY(emit(IntentKind::ObserveOnly, requested, IntentState::Suppressed,
-                     SuppressReason::LedgerBudgetExhausted));
+        if (!already_suppressed(SuppressReason::LedgerBudgetExhausted)) {
+            IntentBounds requested;
+            requested.duration_ticks = config_.intent_duration_ticks;
+            EFG_TRY(emit(IntentKind::ObserveOnly, requested, IntentState::Suppressed,
+                         SuppressReason::LedgerBudgetExhausted));
+        }
         return {};
     }
 
     const u32 fair_divisor = m.competing_flows + 1u;
     const BasisPoints fair_share =
-        static_cast<BasisPoints>(kBasisPointsScale / (fair_divisor == 0 ? 1u : fair_divisor));
+        kBasisPointsScale / (fair_divisor == 0 ? 1u : fair_divisor);
     const BasisPoints needed_reduction =
         m.share_of_available > fair_share ? m.share_of_available - fair_share : 0;
 
@@ -1209,12 +1460,18 @@ Status Governor::produce_intents(FlowRecord& record, std::vector<GovernanceInten
                      SuppressReason::None));
     }
 
-    if (auth.allow_competing_admission_reduction && cls.impact.competing_elephants > 0 &&
+    // A protected competitor is never a target, so only the others are counted.
+    u32 governable_competitors = 0;
+    const auto competitors = resource_aggregate_.find(m.binding_resource);
+    if (competitors != resource_aggregate_.end() && competitors->second.governable > 0) {
+        governable_competitors = competitors->second.governable - 1u;  // without this flow
+    }
+    if (auth.allow_competing_admission_reduction && governable_competitors > 0 &&
         cls.impact.contention_pressure >= auth.min_contention_pressure &&
         !already_live(IntentKind::ReduceCompetingAdmission)) {
         IntentBounds requested;
         requested.admission_reduction = true;
-        requested.targets = cls.impact.competing_elephants;
+        requested.targets = governable_competitors;
         requested.duration_ticks = config_.intent_duration_ticks;
         const IntentState state =
             requested.targets <= ceiling.targets ? IntentState::Authorized : IntentState::Clamped;
@@ -1280,7 +1537,14 @@ StatusOr<DecisionBatch> Governor::tick(Tick now) {
         keys.push_back(entry.first);
     }
 
-    for (const FlowKey& key : keys) {
+    // Flows that lose their justification are handled first. The elephants that
+    // remain are judged after them, so that none is held against a competitor
+    // that the same sweep withdraws.
+    std::vector<FlowKey> remaining;
+    const std::size_t population = keys.size();
+    for (std::size_t index = 0; index < population + remaining.size(); ++index) {
+        const bool judged = index >= population;
+        const FlowKey key = judged ? remaining[index - population] : keys[index];
         const auto it = flows_.find(key);
         if (it == flows_.end()) {
             continue;
@@ -1296,6 +1560,10 @@ StatusOr<DecisionBatch> Governor::tick(Tick now) {
         // A sweep only ever withdraws authority. Qualification requires fresh
         // evidence, so flows that are not currently elephants are left alone.
         if (!was_elephant && !suspend) {
+            continue;
+        }
+        if (!suspend && !judged) {
+            remaining.push_back(key);
             continue;
         }
         StatusOr<FlowDecision> decision = evaluate(record, now);
@@ -1388,6 +1656,9 @@ StatusOr<Explanation> Governor::explain(FlowId flow, Generation generation, Tick
     explanation.history_digest = record.history.digest();
     explanation.history_folded = record.history.folded_count();
     explanation.intents = intents_.for_flow(flow, generation);
+    if (intents_.count_for_flow(flow, generation) > explanation.intents.size()) {
+        explanation.truncated = true;
+    }
     return explanation;
 }
 
@@ -1413,7 +1684,7 @@ void Governor::reset() noexcept {
 
 Status Governor::serialize(ByteWriter& writer) const {
     writer.write_u32(kSchemaVersion);
-    writer.write_u32(1);  // serialization format revision
+    writer.write_u32(2);  // serialization format revision
     writer.write_u64(last_tick_);
     writer.write_u64(classification_sequence_);
     writer.write_u64(intent_sequence_);
@@ -1482,6 +1753,20 @@ Status Governor::serialize(ByteWriter& writer) const {
         encode(writer, intent);
     }
 
+    // Revision 2: the generations that were retired without leaving a record, so
+    // that they stay retired after a restart.
+    std::vector<FlowKey> retired;
+    for (const auto& entry : highest_generation_) {
+        if (flows_.find(FlowKey{entry.first, entry.second}) == flows_.end()) {
+            retired.emplace_back(entry.first, entry.second);
+        }
+    }
+    writer.write_u64(retired.size());
+    for (const FlowKey& key : retired) {
+        writer.write_u64(key.first.value());
+        writer.write_u64(key.second.value());
+    }
+
     if (writer.overflowed()) {
         return make_status(StatusCode::Oversized, "serialized governor state exceeded the ceiling");
     }
@@ -1489,6 +1774,31 @@ Status Governor::serialize(ByteWriter& writer) const {
 }
 
 Status Governor::deserialize(ByteReader& reader, Tick now) {
+    // A stream that turns out to be damaged half way must not leave classifications
+    // and intents behind that were never demoted, so it is read into another
+    // governor and taken over as a whole.
+    Governor staged(config_);
+    staged.incarnation_ = incarnation_;
+    staged.counters_ = counters_;
+    EFG_TRY(staged.restore_state(reader, now));
+    policy_ = std::move(staged.policy_);
+    exit_rules_ = std::move(staged.exit_rules_);
+    capacities_ = std::move(staged.capacities_);
+    paths_ = std::move(staged.paths_);
+    flows_ = std::move(staged.flows_);
+    highest_generation_ = std::move(staged.highest_generation_);
+    binding_index_ = std::move(staged.binding_index_);
+    resource_aggregate_ = std::move(staged.resource_aggregate_);
+    intents_ = std::move(staged.intents_);
+    classification_sequence_ = staged.classification_sequence_;
+    intent_sequence_ = staged.intent_sequence_;
+    last_tick_ = staged.last_tick_;
+    tick_guard_ = staged.tick_guard_;
+    counters_ = staged.counters_;
+    return {};
+}
+
+Status Governor::restore_state(ByteReader& reader, Tick now) {
     u32 schema = 0;
     u32 revision = 0;
     if (!reader.read_u32(schema) || !reader.read_u32(revision)) {
@@ -1497,7 +1807,7 @@ Status Governor::deserialize(ByteReader& reader, Tick now) {
     if (schema != kSchemaVersion) {
         return make_status(StatusCode::VersionMismatch, "governor state schema is not supported");
     }
-    if (revision != 1) {
+    if (revision != 1 && revision != 2) {
         return make_status(StatusCode::VersionMismatch,
                            "governor state serialization revision is not supported");
     }
@@ -1626,8 +1936,10 @@ Status Governor::deserialize(ByteReader& reader, Tick now) {
             return make_status(StatusCode::Truncated, "restored completion state is truncated");
         }
         record.completed_tick = completed_tick;
-        if (gap_detected) {
-            // Gap flags are re-derived from the replayed windows below.
+        if (ledger_completed) {
+            // Marked before the windows are read: a window that arrived after the
+            // completion was accepted, and it must not make the state unreadable.
+            EFG_TRY(record.ledger.mark_completed(ledger_completed_at));
         }
 
         u32 sample_count = 0;
@@ -1646,9 +1958,10 @@ Status Governor::deserialize(ByteReader& reader, Tick now) {
                                    "restored evidence window does not satisfy ledger invariants");
             }
         }
-        if (ledger_completed) {
-            EFG_TRY(record.ledger.mark_completed(ledger_completed_at));
-        }
+        // What the retained windows alone do not show: the gap in front of them and
+        // the windows that were dropped before.
+        record.ledger.restore_marks(
+            gap_detected, has_classification ? classification.measurements.dropped_windows : 0);
 
         u32 transition_count = 0;
         if (!reader.read_u32(transition_count)) {
@@ -1658,24 +1971,18 @@ Status Governor::deserialize(ByteReader& reader, Tick now) {
             return make_status(StatusCode::Oversized,
                                "restored transition population exceeds the ceiling");
         }
+        std::vector<ClassificationTransition> transitions;
         for (u32 t = 0; t < transition_count; ++t) {
             ClassificationTransition transition;
             EFG_TRY(decode(reader, transition));
-            EFG_TRY(record.history.record(transition));
+            transitions.push_back(transition);
         }
         u64 stored_digest = 0;
         u64 folded = 0;
         if (!reader.read_u64(stored_digest) || !reader.read_u64(folded)) {
             return make_status(StatusCode::Truncated, "restored history digest is truncated");
         }
-        if (folded != 0) {
-            return make_status(StatusCode::Unsupported,
-                               "restored history with folded transitions is not supported");
-        }
-        if (stored_digest != record.history.digest()) {
-            return make_status(StatusCode::IntegrityFailure,
-                               "restored classification history digest does not match");
-        }
+        EFG_TRY(record.history.restore(transitions, stored_digest, folded));
         if (has_classification) {
             record.classification = classification;
             record.has_classification = true;
@@ -1696,6 +2003,29 @@ Status Governor::deserialize(ByteReader& reader, Tick now) {
         StatusOr<GovernanceIntent> stored = intents_.record(intent);
         if (!stored.ok()) {
             return stored.status();
+        }
+    }
+
+    if (revision >= 2) {
+        u64 retired_count = 0;
+        if (!reader.read_u64(retired_count)) {
+            return make_status(StatusCode::Truncated, "retired generation count is truncated");
+        }
+        for (u64 i = 0; i < retired_count; ++i) {
+            u64 flow_raw = 0;
+            u64 generation_raw = 0;
+            if (!reader.read_u64(flow_raw) || !reader.read_u64(generation_raw)) {
+                return make_status(StatusCode::Truncated, "retired generation is truncated");
+            }
+            const FlowId flow{flow_raw};
+            const Generation generation{generation_raw};
+            if (!flow.valid() || !generation.valid()) {
+                return make_status(StatusCode::Corrupt, "retired generation is invalid");
+            }
+            Generation& highest = highest_generation_[flow];
+            if (highest < generation) {
+                highest = generation;
+            }
         }
     }
 
@@ -1722,24 +2052,14 @@ Status Governor::resume_after_restore(Tick now) {
         const ElephantState from = record.classification.state;
         if (from == ElephantState::Elephant) {
             ++needing_revalidation;
+            record.revalidation_counted = true;
         }
-        ClassificationTransition transition;
-        transition.at = now;
-        transition.from = from;
-        transition.to = ElephantState::Suspended;
-        transition.authority = AuthorityLevel::None;
-        transition.reasons = record.classification.reasons | ReasonCode::RevalidationRequired;
-        transition.classification = record.classification.id;
-        transition.classification_generation = record.classification.generation;
-        EFG_TRY(record.history.record(transition));
-        record.classification.state = ElephantState::Suspended;
-        record.classification.authority = AuthorityLevel::None;
-        record.classification.reasons |= ReasonCode::RevalidationRequired;
         record.classification.authority_vector.boot = incarnation_.boot.boot;
         record.classification.authority_vector.epoch = incarnation_.boot.epoch;
-        record.enter_streak = 0;
-        record.exit_streak = 0;
-        record.evaluated_tick = now;
+        // The recovery tick may lie before the last tick of the stored state.
+        EFG_TRY(suspend_record(record, now,
+                               record.classification.reasons | ReasonCode::RevalidationRequired));
+        record.evaluated_tick = max_of(now, record.evaluated_tick);
     }
 
     binding_index_.clear();
@@ -1758,6 +2078,44 @@ Status Governor::resume_after_restore(Tick now) {
     tick_guard_.reset();
     EFG_TRY(tick_guard_.observe(now));
     last_tick_ = last_tick_ > now ? last_tick_ : now;
+    return {};
+}
+
+Status Governor::revalidate_after_replay(Tick now) {
+    u64 needing_revalidation = 0;
+    for (auto& entry : flows_) {
+        FlowRecord& record = entry.second;
+        record.enter_streak = 0;
+        record.exit_streak = 0;
+        // What was replayed is not fresh evidence, also where the replay did not
+        // reach a decision about it.
+        const FlowSample* latest = record.ledger.latest();
+        if (latest != nullptr) {
+            record.evaluated_window = latest->window;
+            record.classification.authority_vector.window = latest->window;
+            record.classification.authority_vector.window_sequence = latest->window_sequence;
+        }
+        record.evaluated_tick = max_of(now, record.evaluated_tick);
+        if (!record.has_classification ||
+            record.classification.state == ElephantState::Suspended) {
+            record.classification.digest = record.classification.compute_digest();
+            continue;
+        }
+        if (record.classification.state == ElephantState::Elephant &&
+            !record.revalidation_counted) {
+            ++needing_revalidation;
+            record.revalidation_counted = true;
+        }
+        EFG_TRY(suspend_record(record, now,
+                               record.classification.reasons | ReasonCode::RevalidationRequired));
+        update_index(entry.first, record);
+    }
+    counters_.restored_flows_requiring_revalidation += needing_revalidation;
+
+    u64 fenced = 0;
+    EFG_TRY(intents_.revoke_all(now, IntentState::Fenced, SuppressReason::AuthorityStale, fenced));
+    counters_.intents_fenced += fenced;
+    last_tick_ = max_of(last_tick_, now);
     return {};
 }
 

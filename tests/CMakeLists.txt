@@ -71,3 +71,29 @@ if(EFG_BUILD_APPS)
 else()
     message(STATUS "EFG: multiprocess cluster tests require EFG_BUILD_APPS; skipped")
 endif()
+
+# One case for each documented promise that was once broken.
+foreach(part storage network governor rules)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contract/${part}.cpp")
+        set(target efg-test-contract-${part})
+        add_executable(${target} contract/${part}.cpp)
+        target_link_libraries(${target} PRIVATE efg_test_support)
+        set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+        if(EFG_WARNINGS_AS_ERRORS)
+            efg_apply_warnings(${target})
+        endif()
+        if(EFG_SANITIZE)
+            efg_apply_sanitizers(${target})
+        endif()
+        if(EFG_BUILD_APPS)
+            target_compile_definitions(${target} PRIVATE
+                EFG_TEST_COORDINATOR_BINARY="$<TARGET_FILE:efg-coordinator>"
+                EFG_TEST_WORKER_BINARY="$<TARGET_FILE:efg-worker>"
+                EFG_TEST_GOVERNOR_BINARY="$<TARGET_FILE:efg-governor>"
+                EFG_TEST_BENCH_BINARY="$<TARGET_FILE:efg-bench>"
+            )
+            add_dependencies(${target} efg-coordinator efg-worker efg-governor efg-bench)
+        endif()
+        add_test(NAME efg.contract_${part} COMMAND ${target})
+    endif()
+endforeach()
